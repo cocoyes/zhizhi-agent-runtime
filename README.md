@@ -277,6 +277,7 @@ Most model-backed examples read `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`; 
 | `13-parallel-search` | Opt-in keyless web research via Parallel Search MCP | `go run ./examples/13-parallel-search` |
 | `14-skills` | Offline Skill discovery and bounded execution | `go run ./examples/14-skills` |
 | `15-docker-skills` | Approved Python scripts in disposable Docker containers | `go run ./examples/15-docker-skills` |
+| `16-floo` | Deploy and manage Floo apps via the remote Floo MCP server | `go run ./examples/16-floo` |
 
 ## Further reading
 
