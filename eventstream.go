@@ -47,7 +47,7 @@ func newAsyncRunStream(ctx context.Context, r *runtime, req Request, cfg runConf
 		}
 		var response *Response
 		if err == nil {
-			response, err = r.runComplex(runCtx, req, runID, registry, cfg)
+			response, err = r.runComplex(r.extensionContext(runCtx, req, cfg, runID), req, runID, registry, cfg)
 		}
 		if err != nil {
 			err = standardizeError("agent.stream", err)

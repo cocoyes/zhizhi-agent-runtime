@@ -133,6 +133,10 @@ response, err := agent.Run(ctx, zhizhi.Request{
 
 Register the tools needed for the task first. Complex mode builds a dependency graph, passes results between steps, runs independent steps in parallel, and can replan within the configured budget when a required step fails. See [the complete Agent example](examples/10-full-agent) and [the household workflow](examples/11-household-workflow).
 
+## Web search and scheduled tasks
+
+Use `WithSearch` for Tavily or a custom search provider and `WithSchedule` for tasks stored in memory or in an application-provided store. Both extensions are opt-in. See the [integration guide (Chinese)](docs/search-schedule.md).
+
 ## Connect an MCP server
 
 ```go

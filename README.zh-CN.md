@@ -131,6 +131,10 @@ response, err := agent.Run(ctx, zhizhi.Request{
 
 先注册完成任务所需的工具，再选择复杂模式。框架会生成依赖图、传递前置步骤结果、并行运行独立步骤，并在必需步骤失败时按预算重规划。参见[完整 Agent 示例](examples/10-full-agent)和[家庭事务工作流](examples/11-household-workflow)。
 
+## 智能搜索与定时任务
+
+通过 `WithSearch` 注册 Tavily 或自定义搜索服务，通过 `WithSchedule` 启用定时任务，默认存于内存，也可以由应用注入存储实现。两个选项可以单独使用。参见[工具注册、任务恢复与权限配置](docs/search-schedule.md)。
+
 ## 接入 MCP 服务
 
 ```go

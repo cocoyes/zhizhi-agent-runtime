@@ -129,6 +129,7 @@ type RunIDGenerator func() (string, error)
 type AgentHandler func(context.Context, Request, ...RunOption) (*Response, error)
 type AgentMiddleware func(AgentHandler) AgentHandler
 type config struct {
+	extensions
 	model                  model.Model
 	systemPrompt           string
 	tools                  []tool.Tool
@@ -249,6 +250,9 @@ func New(options ...Option) (Agent, error) {
 	if c.runIDGenerator == nil {
 		c.runIDGenerator = defaultRunID
 	}
+	if err := c.registerExtensions(); err != nil {
+		return nil, err
+	}
 	registry := tool.NewRegistry(c.tools...)
 	if err := registry.Validate(); err != nil {
 		return nil, err
@@ -273,7 +277,12 @@ func New(options ...Option) (Agent, error) {
 		}
 		providers = append(providers, provider)
 	}
-	return &runtime{cfg: c, registry: registry, mcpProviders: providers, observer: c.observer, broker: tool.NewBroker(registry), maxParallel: c.budget.MaxParallelSteps}, nil
+	r := &runtime{cfg: c, registry: registry, mcpProviders: providers, observer: c.observer, broker: tool.NewBroker(registry), maxParallel: c.budget.MaxParallelSteps}
+	if err := r.startExtensions(); err != nil {
+		_ = r.Close(context.Background())
+		return nil, err
+	}
+	return r, nil
 }
 
 func defaultRunID() (string, error) {
@@ -666,6 +675,7 @@ func (r *runtime) Resume(ctx context.Context, req ResumeRequest, options ...RunO
 		}
 		state.ModelCalls, state.ToolCalls = value.Budget.ModelCalls, value.Budget.ToolCalls
 		runCfg.counter.usage = state.Usage
+		ctx = r.extensionContext(ctx, state.Request, runCfg, value.RunID)
 		ctx = context.WithValue(ctx, requestMessagesKey{}, r.requestMessages(state.Request))
 		// Consume authorization before any dispatch so a failed continuation cannot
 		// replay a write using the same checkpoint.
@@ -685,6 +695,7 @@ func (r *runtime) Resume(ctx context.Context, req ResumeRequest, options ...RunO
 	}
 	state.ModelCalls, state.ToolCalls = value.Budget.ModelCalls, value.Budget.ToolCalls
 	runCfg.counter.usage = state.Usage
+	ctx = r.extensionContext(ctx, state.Request, runCfg, value.RunID)
 	if err := r.cfg.checkpointStore.Delete(ctx, value.ID); err != nil {
 		return nil, err
 	}
@@ -1036,14 +1047,10 @@ func (r *runtime) run(ctx context.Context, req Request, options ...RunOption) (r
 			req.Metadata[key] = value
 		}
 	}
-	ctx = contextWithMetadata(ctx, req.Metadata)
+	ctx = r.extensionContext(contextWithMetadata(ctx, req.Metadata), req, runCfg, runID)
 	r.emit(observe.Event{Type: "run.started", RunID: runID, Data: map[string]any{"input_length": len(req.Input)}})
 	if req.Mode == nil {
-		router := r.cfg.router
-		if router == nil {
-			router = route.DefaultRouter{}
-		}
-		intent, routeErr := router.Route(ctx, req.Input, registry.ModelSpecs())
+		intent, routeErr := r.routeRequest(ctx, req.Input, registry.ModelSpecs())
 		if routeErr != nil {
 			r.emit(observe.Event{Type: "run.failed", RunID: runID, Data: map[string]any{"error": routeErr.Error()}})
 			return nil, routeErr
@@ -1749,6 +1756,11 @@ func errString(err error) string {
 }
 
 func (r *runtime) Close(ctx context.Context) error {
+	if r.cfg.owned && r.cfg.scheduler != nil {
+		if err := r.cfg.scheduler.Close(ctx); err != nil {
+			return err
+		}
+	}
 	r.lifecycleMu.Lock()
 	r.closed = true
 	r.lifecycleMu.Unlock()
@@ -1828,11 +1840,7 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 	runCtx = contextWithMetadata(runCtx, req.Metadata)
 	mode := req.Mode
 	if mode == nil {
-		router := r.cfg.router
-		if router == nil {
-			router = route.DefaultRouter{}
-		}
-		intent, routeErr := router.Route(runCtx, req.Input, registry.ModelSpecs())
+		intent, routeErr := r.routeRequest(runCtx, req.Input, registry.ModelSpecs())
 		if routeErr != nil {
 			cancel()
 			return nil, routeErr
@@ -1875,6 +1883,7 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 	if runCfg.observer != nil {
 		r.runObservers.Store(runID, runCfg.observer)
 	}
+	runCtx = r.extensionContext(runCtx, req, runCfg, runID)
 	r.observeBudget(runCtx, runID)
 	onDone := func() { r.runObservers.Delete(runID); r.done() }
 	if runCfg.skills != nil {

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"E:/code/zhizhi/zhizhi-agent-runtime/.agents/skills/comet/scripts/comet-hook-router.mjs\" --platform \"codex\" --project-root \"E:/code/zhizhi/zhizhi-agent-runtime\""
+            "command": "node -e \"const r=require('node:child_process').spawnSync(process.execPath,JSON.parse(Buffer.from('WyJFOlxcY29kZVxcemhpemhpXFx6aGl6aGktYWdlbnQtcnVudGltZVxcLmFnZW50c1xcc2tpbGxzXFxjb21ldFxcc2NyaXB0c1xcY29tZXQtaG9vay1yb3V0ZXIubWpzIiwiLS1wbGF0Zm9ybSIsImNvZGV4IiwiLS1wcm9qZWN0LXJvb3QiLCJFOlxcY29kZVxcemhpemhpXFx6aGl6aGktYWdlbnQtcnVudGltZSJd','base64').toString()),{stdio:'inherit'});process.exit(r.status??1)\""
           }
         ]
       }
