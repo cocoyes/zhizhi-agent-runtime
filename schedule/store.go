@@ -29,13 +29,22 @@ type Store interface {
 	History(ctx context.Context, taskID string, offset, limit int) ([]Run, error)
 }
 
-// ReadyAt defines the eligibility predicate for Store.Ready. Expired leases
-// require recovery even on a paused or cancelled task.
+// LimitReached reports whether new runs are barred. The deadline is exclusive.
+func (t Task) LimitReached(at time.Time) bool {
+	return (t.MaxRuns > 0 && t.ScheduledRunCount >= t.MaxRuns) ||
+		(t.ExpiresAt != nil && !at.Before(*t.ExpiresAt))
+}
+
+// ReadyAt includes idle tasks due for completion, even while paused.
+// Expired leases require recovery even on a paused or cancelled task.
 func (t Task) ReadyAt(now time.Time) bool {
 	if t.LeaseUntil != nil && !t.LeaseUntil.After(now) {
 		return true
 	}
-	return t.ActiveRun == "" && t.Status == Active && t.NextRunAt != nil && !t.NextRunAt.After(now)
+	if t.ActiveRun != "" || (t.Status != Active && t.Status != Paused) {
+		return false
+	}
+	return t.LimitReached(now) || (t.Status == Active && t.NextRunAt != nil && !t.NextRunAt.After(now))
 }
 
 // EventStore is independent of the task transaction. Implementations must

@@ -675,6 +675,7 @@ func (r *runtime) Resume(ctx context.Context, req ResumeRequest, options ...RunO
 		}
 		state.ModelCalls, state.ToolCalls = value.Budget.ModelCalls, value.Budget.ToolCalls
 		runCfg.counter.usage = state.Usage
+		runCfg.model = r.withExtensionTime(ctx, state.Request, runCfg.model, registry)
 		ctx = r.extensionContext(ctx, state.Request, runCfg, value.RunID)
 		ctx = context.WithValue(ctx, requestMessagesKey{}, r.requestMessages(state.Request))
 		// Consume authorization before any dispatch so a failed continuation cannot
@@ -695,6 +696,7 @@ func (r *runtime) Resume(ctx context.Context, req ResumeRequest, options ...RunO
 	}
 	state.ModelCalls, state.ToolCalls = value.Budget.ModelCalls, value.Budget.ToolCalls
 	runCfg.counter.usage = state.Usage
+	runCfg.model = r.withExtensionTime(ctx, state.Request, runCfg.model, registry)
 	ctx = r.extensionContext(ctx, state.Request, runCfg, value.RunID)
 	if err := r.cfg.checkpointStore.Delete(ctx, value.ID); err != nil {
 		return nil, err
@@ -1047,6 +1049,7 @@ func (r *runtime) run(ctx context.Context, req Request, options ...RunOption) (r
 			req.Metadata[key] = value
 		}
 	}
+	runCfg.model = r.withExtensionTime(ctx, req, runCfg.model, registry)
 	ctx = r.extensionContext(contextWithMetadata(ctx, req.Metadata), req, runCfg, runID)
 	r.emit(observe.Event{Type: "run.started", RunID: runID, Data: map[string]any{"input_length": len(req.Input)}})
 	if req.Mode == nil {
@@ -1838,6 +1841,7 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 	}
 	ctx = contextWithMetadata(ctx, req.Metadata)
 	runCtx = contextWithMetadata(runCtx, req.Metadata)
+	runCfg.model = r.withExtensionTime(runCtx, req, runCfg.model, registry)
 	mode := req.Mode
 	if mode == nil {
 		intent, routeErr := r.routeRequest(runCtx, req.Input, registry.ModelSpecs())

@@ -281,6 +281,13 @@ Most model-backed examples read `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`; 
 | `13-parallel-search` | Opt-in keyless web research via Parallel Search MCP | `go run ./examples/13-parallel-search` |
 | `14-skills` | Offline Skill discovery and bounded execution | `go run ./examples/14-skills` |
 | `15-docker-skills` | Approved Python scripts in disposable Docker containers | `go run ./examples/15-docker-skills` |
+| [`16-smart-search`](examples/16-smart-search/README.md) | Local search hints, parallel queries and follow-up searches | `go run ./examples/16-smart-search` |
+| [`17-scheduled-task`](examples/17-scheduled-task/README.md) | Create a recurring task with optional web search, receive a callback, pause and read history | `go run ./examples/17-scheduled-task` |
+| [`18-scheduled-search`](examples/18-scheduled-search/README.md) | Run a scheduled briefing twice and skip previously reported URLs | `go run ./examples/18-scheduled-search` |
+| [`19-chat-with-search`](examples/19-chat-with-search/README.md) | Interactive chat with model-selected web search | `go run ./examples/19-chat-with-search` |
+| [`20-chat-with-tasks`](examples/20-chat-with-tasks/README.md) | Create, manage and trigger tasks in chat, optionally starting with a preset task | `go run ./examples/20-chat-with-tasks` |
+
+Examples 16–20 call a tool-capable OpenAI-compatible model. `TAVILY_API_KEY` is required for examples 16, 18 and 19 and enables optional search in examples 17 and 20. See the linked instructions for configuration and API costs.
 
 ## Further reading
 

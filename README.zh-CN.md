@@ -279,6 +279,13 @@ if pending.Suspended {
 | `13-parallel-search` | 通过 Parallel Search MCP 进行无需密钥的可选网页研究 | `go run ./examples/13-parallel-search` |
 | `14-skills` | 离线 Skill 发现、按需加载和受限执行 | `go run ./examples/14-skills` |
 | `15-docker-skills` | 在临时 Docker 容器内执行已批准的 Python 脚本 | `go run ./examples/15-docker-skills` |
+| [`16-smart-search`](examples/16-smart-search/README.md) | 智能搜索、地区提示、并发查询与多轮补查 | `go run ./examples/16-smart-search` |
+| [`17-scheduled-task`](examples/17-scheduled-task/README.md) | 自然语言创建定时任务、按需联网搜索、接收回调、暂停并查看历史 | `go run ./examples/17-scheduled-task` |
+| [`18-scheduled-search`](examples/18-scheduled-search/README.md) | 定时简报、立即执行与跨次记忆去重 | `go run ./examples/18-scheduled-search` |
+| [`19-chat-with-search`](examples/19-chat-with-search/README.md) | 普通多轮对话，由模型自行决定是否搜索 | `go run ./examples/19-chat-with-search` |
+| [`20-chat-with-tasks`](examples/20-chat-with-tasks/README.md) | 在多轮对话中创建、管理和触发任务，可用 `-preset` 预置任务 | `go run ./examples/20-chat-with-tasks` |
+
+示例 16–20 会调用支持工具调用的 OpenAI 兼容模型。示例 16、18 和 19 需要配置 `TAVILY_API_KEY`，示例 17 和 20 配置后可按需搜索。调用可能产生费用，详见各示例说明。
 
 ## 进一步阅读
 

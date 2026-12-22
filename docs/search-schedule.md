@@ -1,6 +1,6 @@
 # 智能搜索与定时任务
 
-两项能力都按需启用。应用继续使用现有的 `Agent.Run`、`Stream` 和业务工具。初始化时选择模型、工具、搜索服务和存储。任务创建工具只接受名称、单次执行指令和可选的时间规则。
+两项能力都按需启用。应用继续使用现有的 `Agent.Run`、`Stream` 和业务工具。初始化时选择模型、工具、搜索服务和存储。任务创建工具接受名称、单次执行指令、可选的时间规则和结束条件。
 
 ## 最小接入
 
@@ -61,9 +61,13 @@ resp, err := agent.Run(ctx, zhizhi.Request{
 
 宿主从认证信息中提供全局唯一的 UserID。访问任务按用户隔离，SessionID 仅标识来源会话。任务工具缺少用户身份时拒绝操作。回调中的 `r.Snapshot.SessionID` 和 `r.Snapshot.UserID` 可用于投递。框架不写入应用的聊天记录。
 
+## 当前时间
+
+启用搜索或任务工具时，框架会在每次运行时给系统提示追加当前日期和时间，格式为 `YYYY-MM-DD HH:MM:SS`。同一次运行中的多轮搜索共享这个时间，后台任务每次触发时重新取值。无需手动拼接时间。已有的时区配置用于计算当地时间，系统提示中不显示星期或时区。没有配置时使用 UTC。
+
 ## 搜索
 
-`smart_search` 返回查询、去重后的证据和警告，外层模型组织答案。位置提示仅从 `country`、`region`、`city`、`timezone`、`language` 提取。Auto 和 Deep 的英文规划提示词优先使用请求明确指定的地点，新闻查询通过搜索词表达地区。Tavily 适配器仅在通用搜索中传入国家参数。Fast 直接提交查询和语言提示，适用于已改写的搜索词。
+`smart_search` 返回查询、去重后的证据和警告，外层模型组织答案。位置提示仅从 `country`、`region`、`city`、`language` 提取。Auto 和 Deep 的英文规划提示词优先使用请求明确指定的地点，新闻查询通过搜索词表达地区。Tavily 适配器仅在通用搜索中传入国家参数。Fast 直接提交查询和语言提示，适用于已改写的搜索词。
 
 | 模式 | 默认轮数 | 默认请求上限 | 策略 |
 | --- | ---: | ---: | --- |
@@ -78,6 +82,26 @@ resp, err := agent.Run(ctx, zhizhi.Request{
 前台自动注册 `task_create`、`task_list`、`task_get`、`task_update`、`task_pause`、`task_resume`、`task_cancel`、`task_run`、`task_history`。后台隐藏这些管理工具，提供 `task_memory_get` 和 `task_memory_set`。框架维护上次执行时间、成功时间和计数，业务记忆先暂存，成功后提交。后台复用初始化注册的工具、MCP、Skill、审批与复杂规划。请求级工具和临时权限不会持久化。建议通过 `WithScheduledToolFilter` 配置后台白名单，在 Guard 中使用 `zhizhi.TaskFromContext(ctx)` 核验执行身份。
 
 时间规则支持 `interval`、`daily`、`weekly`、`once`、`cron`。每周的 0 表示星期日。Cron 使用五段表达式。一次性任务支持 RFC3339、本地时间、today/tomorrow 配合 HH:MM 或相对秒数。时区依次取规则、Metadata、调度器配置、UTC。容器需要具备 IANA 时区数据。省略规则使用默认间隔，首次触发在一个间隔后。固定间隔按经过的秒数计算，每天和每周按当地日历计算。
+
+### 限制次数和截止时间
+
+例如用户要求“每隔 10 分钟搜索一次 Go 发布动态，共 5 次”，模型可以向 `task_create` 传入以下参数。
+
+```json
+{
+  "name": "Go 发布动态",
+  "instruction": "搜索最新的 Go 发布公告，列出新增内容和官方链接。",
+  "schedule": {"type": "interval", "interval_seconds": 600},
+  "max_runs": 5
+}
+```
+
+- `max_runs` 是任务自创建起允许的自动执行总次数。省略或创建时传 0 表示不限。每次成功领取自动执行时计一次，失败或中断也计入。手动运行、审批恢复不消耗额外次数，停机期间合并补跑只计一次。
+- `expires_at` 是可选的 RFC3339 截止时间，例如 `2030-06-01T18:00:00+08:00`。到达该时刻后不会启动新的执行。已开始的执行可以完成，包括等待审批的执行。暂停期间也会到期。
+- 任一条件达到后，调度器将没有在途执行的任务标记为 `completed`，清空下次执行时间，保留记忆和历史。用 `task_get` 或 `task_list` 查看 `scheduled_run_count`。若已经执行 2 次，想再执行 3 次，应设置 `max_runs: 5`。
+- `task_update` 省略的限制保持不变。传 `max_runs: 0` 取消次数限制，传 `clear_expires_at: true` 取消截止时间。Go 侧使用 `schedule.Definition.MaxRuns` 和 `ExpiresAt` 设置限制，更新时用 `ClearMaxRuns` 和 `ClearExpiresAt` 显式清除。
+
+### 调度器生命周期
 
 `WithSchedule` 自动启动并随 Agent 关闭。需要自行管理生命周期时，改用以下方式，按示例逆序释放。一个 Scheduler 绑定一个执行器。独立使用 `schedule.New` 时可直接配置 `Executor`。
 
@@ -116,7 +140,7 @@ func TaskOptions(tasks schedule.Store, events schedule.EventStore) zhizhi.Option
 ### 实现约定
 
 - `Task`、`Run` 查不到数据时返回 `schedule.ErrNotFound`。`List` 按完整用户 ID 精确匹配，稳定分页。`History` 按任务查询，最近开始的运行排在前面。返回独立快照，避免共享可变引用。
-- `Ready` 只读，条件见 `Task.ReadyAt`。返回到期且无人执行的活动任务，以及任何状态下租约已过期的任务。无需一次加载全部历史。
+- `Ready` 只读，条件见 `Task.ReadyAt`。返回待触发的活动任务、达到结束条件且无在途执行的活动或暂停任务，以及任何状态下租约已过期的任务。自定义存储应持久化 `MaxRuns`、`ExpiresAt`、`ScheduledRunCount`，并在领取任务时原子保存计数。旧记录缺失这些字段时按不限次数、无截止时间、已计 0 次处理。
 - `Commit(ctx, next, run, insertRun)` 原子保存任务和可选执行记录。版本 1 创建，更新要求旧版本等于 `next.Version - 1`。`run == nil` 仅修改任务。插入运行时对执行 ID 及任务 ID 与触发标识的组合分别保证唯一，更新时保持这两项身份不变。冲突返回 `schedule.ErrConflict` 并撤销本次全部变更。可用事务或支持原子比较更新的存储实现。
 - `Append` 按运行 ID 追加正数递增序号，重复或倒序返回 `schedule.ErrConflict`。恢复执行时首条可见事件的序号可能大于 1。`Events` 按序号升序读取严格大于游标的记录。
 - 调度器关闭时不会关闭宿主的存储连接。跨进程恢复完整历史时，任务和事件都需要持久化。

@@ -79,6 +79,9 @@ func New(c Config) (*Scheduler, error) {
 	return &Scheduler{cfg: c, slots: make(chan struct{}, c.MaxConcurrentRuns), wake: make(chan struct{}, 1)}, nil
 }
 
+// Timezone returns the configured fallback for tasks without a time zone.
+func (s *Scheduler) Timezone() string { return s.cfg.Timezone }
+
 func (s *Scheduler) Store() Store           { return s.cfg.Store }
 func (s *Scheduler) EventStore() EventStore { return s.cfg.EventStore }
 
@@ -122,13 +125,40 @@ func (s *Scheduler) callback(fn func()) {
 func (s *Scheduler) save(ctx context.Context, t *Task, r *Run, insert bool) error {
 	t.Version++
 	t.UpdatedAt = now()
+	if t.ActiveRun == "" && (t.Status == Active || t.Status == Paused) && t.LimitReached(t.UpdatedAt) {
+		t.Status, t.NextRunAt = Completed, nil
+	}
 	return s.cfg.Store.Commit(ctx, *t, r, insert)
 }
 
 type Definition struct {
-	Name        string `json:"name"`
-	Instruction string `json:"instruction"`
-	Schedule    *Rule  `json:"schedule,omitempty"`
+	Name        string     `json:"name"`
+	Instruction string     `json:"instruction"`
+	Schedule    *Rule      `json:"schedule,omitempty"`
+	MaxRuns     int64      `json:"max_runs,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	// Update leaves omitted limits unchanged. These flags remove them explicitly.
+	ClearMaxRuns   bool `json:"-"`
+	ClearExpiresAt bool `json:"-"`
+}
+
+func (t *Task) applyLimits(d Definition) error {
+	if d.MaxRuns < 0 {
+		return errors.New("schedule: max_runs cannot be negative")
+	}
+	if (d.ClearMaxRuns && d.MaxRuns != 0) || (d.ClearExpiresAt && d.ExpiresAt != nil) {
+		return errors.New("schedule: cannot set and clear the same limit")
+	}
+	if d.MaxRuns > 0 || d.ClearMaxRuns {
+		t.MaxRuns = d.MaxRuns
+	}
+	if d.ClearExpiresAt {
+		t.ExpiresAt = nil
+	} else if d.ExpiresAt != nil {
+		until := d.ExpiresAt.UTC()
+		t.ExpiresAt = &until
+	}
+	return nil
 }
 
 func (s *Scheduler) Create(ctx context.Context, c Context, d Definition) (Task, error) {
@@ -159,6 +189,12 @@ func (s *Scheduler) Create(ctx context.Context, c Context, d Definition) (Task, 
 		return Task{}, err
 	}
 	t := Task{ID: id(), Context: c, Name: d.Name, Instruction: d.Instruction, Schedule: rule, CreatedAt: at, NextRunAt: &next, Status: Active}
+	if err := t.applyLimits(d); err != nil {
+		return Task{}, err
+	}
+	if t.ExpiresAt != nil && !t.ExpiresAt.After(at) {
+		return Task{}, errors.New("schedule: expires_at must be in the future")
+	}
 	err = s.save(ctx, &t, nil, false)
 	if err == nil {
 		s.notify()
@@ -186,6 +222,15 @@ func (s *Scheduler) Update(ctx context.Context, user, key string, d Definition, 
 	}
 	if t.Status == Cancelled || t.Status == Completed {
 		return Task{}, errors.New("schedule: task closed")
+	}
+	if t.ActiveRun == "" && t.LimitReached(now()) {
+		if err := s.save(ctx, &t, nil, false); err != nil {
+			return Task{}, err
+		}
+		return Task{}, ErrLimitReached
+	}
+	if err := t.applyLimits(d); err != nil {
+		return Task{}, err
 	}
 	if d.Name != "" {
 		t.Name = d.Name
@@ -284,7 +329,7 @@ func (s *Scheduler) loop(ctx context.Context, batch []Task) {
 				continue
 			}
 			_, err := s.launch(t, false, nil)
-			if err != nil && !errors.Is(err, ErrConflict) {
+			if err != nil && !errors.Is(err, ErrConflict) && !errors.Is(err, ErrLimitReached) {
 				s.report(err)
 			}
 		}
@@ -371,6 +416,13 @@ func (s *Scheduler) claim(ctx context.Context, t Task, manual bool, resume *cont
 		r = resume.run
 		r.Status = Running
 	} else {
+		// Check again at claim time. A queued task may have expired since Ready.
+		if t.ActiveRun == "" && (t.Status == Active || t.Status == Paused) && t.LimitReached(at) {
+			if err := s.save(ctx, &t, nil, false); err != nil {
+				return Run{}, err
+			}
+			return Run{}, ErrLimitReached
+		}
 		if t.ActiveRun != "" || t.Status != Active {
 			return Run{}, ErrConflict
 		}
@@ -382,7 +434,10 @@ func (s *Scheduler) claim(ctx context.Context, t Task, manual bool, resume *cont
 			}
 			r.ScheduledAt = *t.NextRunAt
 			r.TriggerKey = "scheduled:" + r.ScheduledAt.Format(time.RFC3339Nano)
+			t.ScheduledRunCount++
 			t.NextRunAt = nil
+			// Keep the next candidate until finish: limits may be extended
+			// during execution or while awaiting approval.
 			if t.Schedule.Type != "once" {
 				base := at
 				if t.Schedule.Type == "interval" {

@@ -14,10 +14,13 @@ type taskKey struct {
 }
 
 type taskPatch struct {
-	ID          string         `json:"id"`
-	Name        string         `json:"name,omitempty"`
-	Instruction string         `json:"instruction,omitempty"`
-	Schedule    *schedule.Rule `json:"schedule,omitempty"`
+	ID             string         `json:"id"`
+	Name           string         `json:"name,omitempty"`
+	Instruction    string         `json:"instruction,omitempty"`
+	Schedule       *schedule.Rule `json:"schedule,omitempty"`
+	MaxRuns        *int64         `json:"max_runs,omitempty" jsonschema:"minimum=0"`
+	ExpiresAt      *time.Time     `json:"expires_at,omitempty"`
+	ClearExpiresAt bool           `json:"clear_expires_at,omitempty"`
 }
 
 type taskPage struct {
@@ -38,23 +41,34 @@ type runView struct {
 }
 
 type taskView struct {
-	ID          string        `json:"id"`
-	Name        string        `json:"name"`
-	Instruction string        `json:"instruction"`
-	Schedule    schedule.Rule `json:"schedule"`
-	Status      string        `json:"status"`
-	Next        *time.Time    `json:"next_run_at,omitempty"`
+	ID                string        `json:"id"`
+	Name              string        `json:"name"`
+	Instruction       string        `json:"instruction"`
+	Schedule          schedule.Rule `json:"schedule"`
+	Status            string        `json:"status"`
+	Next              *time.Time    `json:"next_run_at,omitempty"`
+	MaxRuns           int64         `json:"max_runs,omitempty"`
+	ScheduledRunCount int64         `json:"scheduled_run_count"`
+	ExpiresAt         *time.Time    `json:"expires_at,omitempty"`
 }
 
 func view(t schedule.Task, err error) (taskView, error) {
-	return taskView{t.ID, t.Name, t.Instruction, t.Schedule, t.Status, t.NextRunAt}, err
+	next := t.NextRunAt
+	if next != nil && t.LimitReached(*next) {
+		next = nil
+	}
+	return taskView{
+		ID: t.ID, Name: t.Name, Instruction: t.Instruction, Schedule: t.Schedule, Status: t.Status, Next: next,
+		MaxRuns: t.MaxRuns, ScheduledRunCount: t.ScheduledRunCount, ExpiresAt: t.ExpiresAt,
+	}, err
 }
 
 func writeOptions() []tool.FuncOption {
 	return []tool.FuncOption{tool.WithSideEffect(tool.SideEffectWrite), tool.WithIdempotency(tool.IdempotencyNonIdempotent), tool.WithRetryable(false)}
 }
 
-const ruleHelp = ` Use interval_seconds for interval, HH:MM for daily or weekly (weekdays 0=Sunday through 6=Saturday), for once use at (today or tomorrow with time, local YYYY-MM-DDTHH:MM, or RFC3339) or interval_seconds for a relative delay, five-field expression for cron. Omit timezone to inherit, otherwise use an IANA zone.`
+const ruleHelp = ` Use interval_seconds for interval, HH:MM for daily or weekly (weekdays 0=Sunday through 6=Saturday), for once use at (today or tomorrow with time, local YYYY-MM-DDTHH:MM, or RFC3339) or interval_seconds for a relative delay, five-field expression for cron. Omit timezone to inherit, otherwise use an IANA zone.
+Set top-level max_runs for a total number of scheduled executions (including failures, excluding manual runs). For example, every ten minutes five times means schedule={"type":"interval","interval_seconds":600} and max_runs=5. Use top-level expires_at for an exclusive RFC3339 deadline. The first limit reached ends the task. Omit unspecified limits. Keep limits out of the execution instruction.`
 
 func taskTools(s *schedule.Scheduler) []tool.Tool {
 	transition := func(name, description, status string) tool.Tool {
@@ -85,8 +99,13 @@ func taskTools(s *schedule.Scheduler) []tool.Tool {
 			}
 			return result, err
 		}),
-		tool.Func("task_update", "Change only requested fields of one existing task. Supply a complete rule when changing its schedule."+ruleHelp, func(ctx context.Context, d taskPatch) (taskView, error) {
-			return view(s.Update(ctx, scope(ctx).UserID, d.ID, schedule.Definition{Name: d.Name, Instruction: d.Instruction, Schedule: d.Schedule}, ""))
+		tool.Func("task_update", "Change only requested fields of one existing task. Supply a complete rule when changing its schedule. For N more runs, read scheduled_run_count and add N to get max_runs. Set max_runs to 0 or clear_expires_at to true to remove the respective limit."+ruleHelp, func(ctx context.Context, d taskPatch) (taskView, error) {
+			patch := schedule.Definition{Name: d.Name, Instruction: d.Instruction, Schedule: d.Schedule, ExpiresAt: d.ExpiresAt, ClearExpiresAt: d.ClearExpiresAt}
+			if d.MaxRuns != nil {
+				patch.MaxRuns = *d.MaxRuns
+				patch.ClearMaxRuns = *d.MaxRuns == 0
+			}
+			return view(s.Update(ctx, scope(ctx).UserID, d.ID, patch, ""))
 		}, writeOptions()...),
 		transition("task_pause", "Pause future triggers of the specified task.", schedule.Paused),
 		transition("task_resume", "Resume scheduling a paused task. Missed occurrences are coalesced.", schedule.Active),

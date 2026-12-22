@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	ErrConflict = errors.New("schedule: stale task version")
-	ErrNotFound = errors.New("schedule: not found")
+	ErrConflict     = errors.New("schedule: stale task version")
+	ErrNotFound     = errors.New("schedule: not found")
+	ErrLimitReached = errors.New("schedule: run limit or expiration reached")
 )
 
 const (
@@ -129,12 +130,17 @@ type Task struct {
 	LastRunAt     *time.Time     `json:"last_run_at"`
 	LastSuccessAt *time.Time     `json:"last_success_at"`
 	RunCount      int64          `json:"run_count"`
-	FailureCount  int64          `json:"failure_count"`
-	Version       int64          `json:"version"`
-	ActiveRun     string         `json:"active_run"`
-	LeaseUntil    *time.Time     `json:"lease_until"`
-	CreatedAt     time.Time      `json:"created_at"`
-	UpdatedAt     time.Time      `json:"updated_at"`
+	// ScheduledRunCount excludes manual runs and counts an automatic run
+	// exactly once, when the claim commits, regardless of its outcome.
+	ScheduledRunCount int64      `json:"scheduled_run_count"`
+	MaxRuns           int64      `json:"max_runs,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	FailureCount      int64      `json:"failure_count"`
+	Version           int64      `json:"version"`
+	ActiveRun         string     `json:"active_run"`
+	LeaseUntil        *time.Time `json:"lease_until"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 type Result struct {

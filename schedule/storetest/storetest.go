@@ -73,6 +73,9 @@ func Run(t *testing.T, newStore func() schedule.Store) {
 	next.ActiveRun = ""
 	next.LeaseUntil = nil
 	next.Status = schedule.Paused
+	next.MaxRuns = 3
+	next.ScheduledRunCount = 1
+	next.ExpiresAt = &lease
 	duplicate := history[0]
 	duplicate.ID = "duplicate"
 	if err := s.Commit(ctx, next, &duplicate, true); !errors.Is(err, schedule.ErrConflict) {
@@ -86,6 +89,12 @@ func Run(t *testing.T, newStore func() schedule.Store) {
 	saved, err := s.Task(ctx, task.ID)
 	if err != nil || saved.ActiveRun != "" || saved.Status != schedule.Paused {
 		t.Fatalf("final task: %v, %v", saved, err)
+	}
+	if saved.MaxRuns != 3 || saved.ScheduledRunCount != 1 || saved.ExpiresAt == nil || !saved.ExpiresAt.Equal(lease) {
+		t.Fatal("task limits missing from saved state")
+	}
+	if due, err := s.Ready(ctx, lease, 1); err != nil || len(due) != 1 || due[0].ID != task.ID {
+		t.Fatalf("expired paused task: %v, %v", due, err)
 	}
 	run, err := s.Run(ctx, history[0].ID)
 	if err != nil || run.Status != schedule.Interrupted {

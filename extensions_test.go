@@ -17,11 +17,37 @@ import (
 
 type taskModel struct {
 	scriptedModel
-	t *testing.T
+	t         *testing.T
+	reference string
 }
 
 func (m *taskModel) Generate(ctx context.Context, in model.ModelInput) (*model.ModelOutput, error) {
 	m.calls++
+	if len(in.Messages) == 0 || in.Messages[0].Role != model.RoleSystem {
+		m.t.Error("missing time context")
+		return &model.ModelOutput{}, nil
+	}
+	prompt := in.Messages[0].Content
+	const prefix = "Current date and time: "
+	_, tail, ok := strings.Cut(prompt, prefix)
+	stamp, _, _ := strings.Cut(tail, ".")
+	if !ok || strings.Count(prompt, prefix) != 1 {
+		m.t.Errorf("expected one current time in call %d", m.calls)
+	}
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return nil, err
+	}
+	ref, err := time.ParseInLocation(time.DateTime, stamp, loc)
+	if err != nil || time.Since(ref).Abs() > time.Minute {
+		m.t.Errorf("invalid time reference %q", stamp)
+	}
+	if m.calls == 1 || m.calls == 3 {
+		m.reference = stamp
+	}
+	if m.reference != stamp {
+		m.t.Errorf("inconsistent clock within run %d", m.calls)
+	}
 	catalog := map[string]bool{}
 	for _, s := range in.Tools {
 		catalog[s.Function.Name] = true
@@ -36,11 +62,11 @@ func (m *taskModel) Generate(ctx context.Context, in model.ModelInput) (*model.M
 	}
 	switch m.calls {
 	case 1:
-		return invoke("task_create", `{"name":"news","instruction":"Find local releases","schedule":{"type":"daily","time":"09:30"}}`)
+		return invoke("task_create", `{"name":"news","instruction":"Find local releases","schedule":{"type":"daily","time":"09:30"},"max_runs":5,"expires_at":"2099-12-31T16:00:00Z"}`)
 	case 2:
 		return &model.ModelOutput{Text: "created"}, nil
 	case 3:
-		if catalog["task_create"] || !catalog["task_memory_get"] || !strings.Contains(in.Messages[0].Content, "Find local releases") {
+		if catalog["task_create"] || !catalog["task_memory_get"] || !strings.Contains(in.Messages[len(in.Messages)-1].Content, "Find local releases") {
 			m.t.Errorf("invalid task scope")
 		}
 		return invoke("smart_search", `{"query":"local releases"}`)
@@ -92,6 +118,9 @@ func TestScheduledSearch(t *testing.T) {
 		t.Fatalf("create: %+v %v %+v", tasks, err, resp)
 	}
 	key := tasks[0].ID
+	if tasks[0].MaxRuns != 5 || tasks[0].ExpiresAt == nil {
+		t.Fatal("creation tool lost the scheduled limits")
+	}
 	if _, err = s.RunNow(ctx, "other", key); err != schedule.ErrNotFound {
 		t.Fatal("ownership")
 	}
@@ -105,7 +134,7 @@ func TestScheduledSearch(t *testing.T) {
 			t.Fatal("event store override ignored")
 		}
 		events, _ := s.EventStore().Events(ctx, r.ID, 0, 100)
-		if r.Status != schedule.Succeeded || task.Memory["seen"] != "news" || len(events) < 10 || r.Output != "report" || m.calls != 7 {
+		if r.Status != schedule.Succeeded || task.ScheduledRunCount != 0 || task.RunCount != 1 || task.Memory["seen"] != "news" || len(events) < 10 || r.Output != "report" || m.calls != 7 {
 			t.Fatalf("run: %+v events: %+v", r, events)
 		}
 	case <-time.After(5 * time.Second):
