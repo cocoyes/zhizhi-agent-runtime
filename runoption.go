@@ -29,6 +29,8 @@ type RunToolFilter func(tool.Spec) bool
 type RunOption func(*runConfig) error
 
 type runConfig struct {
+	instructions          instructionSnapshot
+	providers             []*RunInstructionProvider
 	skills                *skillScope
 	tools                 []tool.Tool
 	filter                RunToolFilter

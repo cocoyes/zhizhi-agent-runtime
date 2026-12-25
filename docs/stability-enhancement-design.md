@@ -1,47 +1,47 @@
-# Agent Runtime 稳定性增强设计
+# Agent runtime reliability design
 
-## 执行摘要
+## Executive summary
 
-当前系统在结构化输出失败时缺乏有效降级路径,导致合法请求在工具执行前失败。本方案通过**多层防御架构**,在保留结构化规划能力的同时,建立从规则修复到降级执行的完整容错链。
+Structured output errors can stop valid requests before any tool runs. This design preserves structured planning and adds successive recovery options, from deterministic repair to fallback execution.
 
-## 核心问题
+## Core problems
 
-### 1. 单点脆弱性
+### 1. A single point of failure
 ```
-用户请求 → Planner → 验证 → [失败] → Repair → [失败] → 全局失败
+Request → Planner → Validation → [Failure] → Repair → [Failure] → Run failure
                                   ↑
-                          过度依赖 LLM 精准输出
+                       Dependence on precise LLM output
 ```
 
-### 2. 典型失败场景
-- **Schema-less 工具链**: MCP 工具无 `output_schema`,planner 生成非法 binding
-- **复杂条件分支**: 条件逻辑过于复杂,LLM 难以生成合法 JSON
-- **预算冲突**: 工具预算设置不合理,无法满足约束
-- **语义冲突**: 替换步骤与原步骤能力不兼容
+### 2. Typical failures
+- **Tools without schemas** can lead the planner to generate invalid bindings when MCP tools omit `output_schema`.
+- **Complex branches** make valid JSON harder to generate.
+- **Budget conflicts** prevent the plan from satisfying tool constraints.
+- **Semantic conflicts** arise when a replacement lacks compatible capabilities.
 
-### 3. 根本原因
-1. **验证过于严格**: 在没有容错的情况下,严格验证导致合法需求被拒绝
-2. **Repair 机制单一**: 只依赖 LLM 重试,没有基于规则的自动修复
-3. **缺乏降级路径**: 无法部分执行或简化计划
-4. **错误传播**: 一个步骤的问题影响整个执行
+### 3. Root causes
+1. Strict validation without recovery rejects legitimate requests.
+2. Repair depends entirely on LLM retries and lacks deterministic fixes.
+3. The runtime cannot simplify a plan or execute a subset.
+4. One step failure can stop the entire run.
 
-## 多层防御架构
+## Layered recovery
 
 ```
-层级 1: 智能 Planner (减少错误产生)
-   ↓ [失败]
-层级 2: 规则修复器 (自动修正已知问题)
-   ↓ [失败]
-层级 3: LLM Repair (处理未知模式)
-   ↓ [失败]
-层级 4: 计划简化器 (降级为更简单的执行模式)
-   ↓ [失败]
-层级 5: 应急执行器 (最小化功能保证)
+Layer 1  Constraint-aware planner reduces errors
+   ↓ [Failure]
+Layer 2  Rule-based repair corrects known problems
+   ↓ [Failure]
+Layer 3  LLM repair handles unfamiliar patterns
+   ↓ [Failure]
+Layer 4  Plan simplification reduces execution complexity
+   ↓ [Failure]
+Layer 5  Emergency execution preserves basic functionality
 ```
 
-### 层级 1: 智能 Planner
+### Layer 1. Constraint-aware planning
 
-**增强 Prompt 工程**
+**Prompt construction**
 
 ```go
 // plan/prompt_builder.go
@@ -50,27 +50,27 @@ type PromptContext struct {
     UserGoal     string
     Constraints  []string
     Examples     []PlanExample
-    PreviousErrors []ValidationError // 从历史学习
+    PreviousErrors []ValidationError // Learn from earlier failures
 }
 
 func BuildPlannerPrompt(ctx PromptContext) string {
-    // 动态构建包含约束的 prompt
+    // Build the prompt with current constraints.
     rules := []string{
-        "基础规则: 只返回可执行的 JSON,格式为 {version,steps}",
+        "Return only executable JSON in the form {version,steps}",
     }
     
-    // 根据工具特性添加规则
+    // Add rules based on tool characteristics.
     if hasSchemalessTools(ctx.Tools) {
         rules = append(rules, 
-            "Schema-less 规则: output_schema 为 null 的工具不得作为 binding 来源",
-            "替代方案: 使用 mode='agentic' 合并需要观察的工具链",
+            "Tools with null output_schema cannot serve as binding sources",
+            "Combine chains that require observations using mode='agentic'",
         )
     }
     
-    // 添加负面示例(从之前的错误学习)
+    // Include negative examples from prior errors.
     if len(ctx.PreviousErrors) > 0 {
         rules = append(rules, fmt.Sprintf(
-            "避免错误: %s", 
+            "Avoid this error: %s",
             summarizeErrors(ctx.PreviousErrors),
         ))
     }
@@ -79,27 +79,27 @@ func BuildPlannerPrompt(ctx PromptContext) string {
 }
 ```
 
-**工具分类与模式选择**
+**Tool classification and mode selection**
 
 ```go
 // plan/tool_analyzer.go
 type ToolPattern string
 
 const (
-    PatternDeterministic  ToolPattern = "deterministic"   // 有 schema,可用 binding
-    PatternSchemaless     ToolPattern = "schemaless"      // 无 schema
-    PatternChain          ToolPattern = "chain"           // 需串联观察
-    PatternParallel       ToolPattern = "parallel"        // 可并行
+    PatternDeterministic  ToolPattern = "deterministic"   // Schema supports bindings
+    PatternSchemaless     ToolPattern = "schemaless"      // No schema
+    PatternChain          ToolPattern = "chain"           // Observations feed later calls
+    PatternParallel       ToolPattern = "parallel"        // Independent calls
 )
 
 type ToolChainAnalysis struct {
     Patterns      []ToolPattern
     Recommendation string  // "use_agentic" | "use_bindings" | "mixed"
-    MaxComplexity int      // 预估难度
+    MaxComplexity int      // Estimated difficulty
 }
 
 func AnalyzeToolChain(tools []model.ToolSpec, goal string) ToolChainAnalysis {
-    // 静态分析工具能力
+    // Analyze tool capabilities statically.
     patterns := []ToolPattern{}
     
     hasSchemaless := false
@@ -110,12 +110,12 @@ func AnalyzeToolChain(tools []model.ToolSpec, goal string) ToolChainAnalysis {
         }
     }
     
-    // 根据模式推荐执行策略
+    // Recommend a strategy based on the pattern.
     if hasSchemaless && needsChaining(tools, goal) {
         return ToolChainAnalysis{
             Patterns: patterns,
             Recommendation: "use_agentic",
-            MaxComplexity: 2, // 降低复杂度
+            MaxComplexity: 2, // Limit complexity
         }
     }
     
@@ -127,9 +127,9 @@ func AnalyzeToolChain(tools []model.ToolSpec, goal string) ToolChainAnalysis {
 }
 ```
 
-### 层级 2: 规则修复器
+### Layer 2. Rule-based repair
 
-**自动修正已知问题模式**
+**Correct known failure patterns automatically**
 
 ```go
 // plan/rule_fixer.go
@@ -142,7 +142,7 @@ type FixRule interface {
     Apply(p plan.Plan, tools []model.ToolSpec) (plan.Plan, bool, error)
 }
 
-// 规则 1: Schema-less Binding 转 Agentic
+// Rule 1 converts bindings without schemas to agentic steps.
 type SchemalessBindingFix struct{}
 
 func (f *SchemalessBindingFix) Match(p plan.Plan, err error) bool {
@@ -151,7 +151,7 @@ func (f *SchemalessBindingFix) Match(p plan.Plan, err error) bool {
 }
 
 func (f *SchemalessBindingFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.Plan, bool, error) {
-    // 找到有问题的步骤
+    // Find affected steps.
     problematicSteps := []plan.Step{}
     sourceSteps := map[string]plan.Step{}
     
@@ -164,7 +164,7 @@ func (f *SchemalessBindingFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.
             source := sourceSteps[binding.SourceStep]
             tool, _ := findToolByCapability(tools, source.Capability)
             
-            // 检测 schema-less binding
+            // Detect bindings without source schemas.
             if tool.OutputSchema == nil {
                 problematicSteps = append(problematicSteps, source, step)
             }
@@ -175,7 +175,7 @@ func (f *SchemalessBindingFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.
         return p, false, nil
     }
     
-    // 合并为一个 agentic 步骤
+    // Merge into a single agentic step.
     capabilities := []string{}
     for _, step := range problematicSteps {
         capabilities = append(capabilities, step.Capability)
@@ -185,7 +185,7 @@ func (f *SchemalessBindingFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.
         ID:               generateID("agentic-fix"),
         Mode:             plan.StepModeAgentic,
         Goal:             extractGoal(problematicSteps),
-        SuccessCriteria:  "根据工具观察完成任务,缺少信息时询问",
+        SuccessCriteria:  "Use tool observations to complete the task. Ask for missing information.",
         Capabilities:     unique(capabilities),
         ToolBudget:       plan.ToolCallBudget{
             Min: 1,
@@ -194,7 +194,7 @@ func (f *SchemalessBindingFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.
         },
     }
     
-    // 替换原步骤
+    // Replace the original steps.
     newPlan := removeSteps(p, problematicSteps)
     newPlan.Steps = append(newPlan.Steps, agenticStep)
     newPlan.Version++
@@ -202,7 +202,7 @@ func (f *SchemalessBindingFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.
     return newPlan.Normalize()
 }
 
-// 规则 2: 预算冲突修复
+// Rule 2 resolves budget conflicts.
 type BudgetConflictFix struct{}
 
 func (f *BudgetConflictFix) Match(p plan.Plan, err error) bool {
@@ -216,7 +216,7 @@ func (f *BudgetConflictFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.Pla
         if p.Steps[i].Mode == plan.StepModeAgentic {
             budget := &p.Steps[i].ToolBudget
             
-            // 修正不合法的预算
+            // Correct invalid budget values.
             if budget.Min < 0 {
                 budget.Min = 0
                 fixed = true
@@ -243,7 +243,7 @@ func (f *BudgetConflictFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.Pla
     return p, false, nil
 }
 
-// 规则 3: 循环依赖修复
+// Rule 3 resolves dependency cycles.
 type CircularDependencyFix struct{}
 
 func (f *CircularDependencyFix) Match(p plan.Plan, err error) bool {
@@ -252,31 +252,31 @@ func (f *CircularDependencyFix) Match(p plan.Plan, err error) bool {
 }
 
 func (f *CircularDependencyFix) Apply(p plan.Plan, tools []model.ToolSpec) (plan.Plan, bool, error) {
-    // 拓扑排序找环
+    // Find cycles using a topological sort.
     sorted, hasCycle := topologicalSort(p.Steps)
     if !hasCycle {
         return p, false, nil
     }
     
-    // 打破环:移除最弱的依赖
+    // Remove the weakest dependency to break the cycle.
     p.Steps = removeWeakestDependency(sorted)
     p.Version++
     return p.Normalize()
 }
 ```
 
-**规则修复器集成**
+**Integrating rule-based repair**
 
 ```go
 // plan/planner.go
 func (p *ModelPlanner) PlanWithAutoFix(ctx context.Context, input string, tools []model.ToolSpec) (plan.Plan, error) {
-    // 第一次尝试
+    // First attempt
     result, err := p.Plan(ctx, input, tools)
     if err == nil {
         return result, nil
     }
     
-    // 应用规则修复
+    // Apply repair rules.
     fixer := &RuleFixer{
         Rules: []FixRule{
             &SchemalessBindingFix{},
@@ -292,7 +292,7 @@ func (p *ModelPlanner) PlanWithAutoFix(ctx context.Context, input string, tools 
                 continue
             }
             if applied {
-                // 验证修复后的计划
+                // Validate the repaired plan.
                 if validateErr := fixed.Validate(); validateErr == nil {
                     if validateErr := plan.ValidateAgainstTools(fixed, tools); validateErr == nil {
                         p.trace("rule_fixer.success", map[string]any{
@@ -306,67 +306,67 @@ func (p *ModelPlanner) PlanWithAutoFix(ctx context.Context, input string, tools 
         }
     }
     
-    // 规则修复失败,继续 LLM repair
+    // Continue with LLM repair when rules fail.
     return result, err
 }
 ```
 
-### 层级 3: 增强 LLM Repair
+### Layer 3. Targeted LLM repair
 
-**上下文增强的 Repair**
+**Include the failure context**
 
 ```go
 // plan/enhanced_repair.go
 func BuildRepairPrompt(original plan.Plan, validationErr error, tools []model.ToolSpec) string {
-    // 分析错误类型
+    // Classify the error.
     errorType := classifyError(validationErr)
     
-    prompt := "修复计划错误。原始错误:\n" + validationErr.Error() + "\n\n"
+    prompt := "Repair the plan based on this validation error.\n" + validationErr.Error() + "\n\n"
     
-    // 根据错误类型提供针对性指导
+    // Provide guidance specific to the failure.
     switch errorType {
     case "schema_missing":
         prompt += `
-Schema 缺失修复指南:
-1. 检查工具目录中哪些工具的 output_schema 为 null
-2. 不得为这些工具创建 binding 的 source_path
-3. 如果需要串联,使用 mode: "agentic":
+Handling missing schemas
+1. Find tools with null output_schema in the catalog.
+2. Never create a binding source_path for those tools.
+3. Use mode "agentic" to chain calls when necessary.
    {
      "id": "combined",
      "mode": "agentic",
-     "goal": "明确的目标",
-     "success_criteria": "成功标准",
+     "goal": "A specific objective",
+     "success_criteria": "Conditions for success",
      "capabilities": ["tool1", "tool2"],
      "tool_budget": {"min": 1, "max": 3, "required_successes": 1}
    }
 `
     case "budget_invalid":
         prompt += `
-预算修复指南:
-1. 确保 0 <= min <= max
-2. 确保 0 <= required_successes <= max
-3. max 必须 >= 1
-4. 为 agentic 步骤设置合理上限(通常 2-5 次调用)
+Repairing budgets
+1. Ensure 0 <= min <= max.
+2. Ensure 0 <= required_successes <= max.
+3. Set max >= 1.
+4. Choose a reasonable cap for agentic steps, typically 2 to 5 calls.
 `
     case "binding_invalid":
         prompt += `
-Binding 修复指南:
-1. source_path 必须存在于源工具的 output_schema 中
-2. target_path 必须存在于目标工具的 input_schema 中
-3. 如果源工具 output_schema 为 null,删除 binding,改用 agentic 模式
+Repairing bindings
+1. Verify source_path exists in the source tool's output_schema.
+2. Verify target_path exists in the target tool's input_schema.
+3. If the source output_schema is null, remove the binding and use agentic mode.
 `
     }
     
-    // 附加工具详情
-    prompt += "\n可用工具详情:\n" + formatToolDetails(tools)
+    // Append tool details.
+    prompt += "\nAvailable tool details\n" + formatToolDetails(tools)
     
     return prompt
 }
 ```
 
-### 层级 4: 计划简化器
+### Layer 4. Plan simplification
 
-**降级策略**
+**Fallback strategies**
 
 ```go
 // plan/simplifier.go
@@ -376,15 +376,15 @@ type Simplifier struct {
 }
 
 func (s *Simplifier) SimplifyPlan(p plan.Plan, tools []model.ToolSpec) (plan.Plan, error) {
-    // 策略 1: 移除可选步骤
+    // Strategy 1 removes optional steps.
     essentialSteps := filterEssentialSteps(p.Steps)
     
-    // 策略 2: 将所有步骤合并为一个 agentic
+    // Strategy 2 combines all steps into one agentic step.
     if len(essentialSteps) > 1 && s.MaxAgenticTools > 0 {
         return s.mergeToAgentic(p, essentialSteps, tools)
     }
     
-    // 策略 3: 只执行第一个可行步骤
+    // Strategy 3 runs only the first viable step.
     if s.AllowPartialExecution && len(essentialSteps) > 0 {
         return plan.Plan{
             ID:      p.ID,
@@ -407,7 +407,7 @@ func (s *Simplifier) mergeToAgentic(p plan.Plan, steps []plan.Step, tools []mode
         }
     }
     
-    // 限制工具数量
+    // Limit the number of tools.
     if len(capabilities) > s.MaxAgenticTools {
         capabilities = capabilities[:s.MaxAgenticTools]
     }
@@ -416,12 +416,12 @@ func (s *Simplifier) mergeToAgentic(p plan.Plan, steps []plan.Step, tools []mode
         ID:   "simplified-agentic",
         Mode: plan.StepModeAgentic,
         Goal: p.Goal,
-        SuccessCriteria: "尽可能完成任务,无法完成时说明原因",
+        SuccessCriteria: "Complete as much of the task as possible and explain any limitations.",
         Capabilities: unique(capabilities),
         ToolBudget: plan.ToolCallBudget{
             Min: 0,
             Max: min(len(capabilities)*2, s.MaxAgenticTools*2),
-            RequiredSuccesses: 0, // 允许部分成功
+            RequiredSuccesses: 0, // Allow partial success
         },
     }
     
@@ -434,9 +434,9 @@ func (s *Simplifier) mergeToAgentic(p plan.Plan, steps []plan.Step, tools []mode
 }
 ```
 
-### 层级 5: 应急执行器
+### Layer 5. Emergency execution
 
-**无计划直接执行**
+**Execute directly without a plan**
 
 ```go
 // plan/emergency.go
@@ -446,7 +446,7 @@ type EmergencyExecutor struct {
 }
 
 func (e *EmergencyExecutor) Execute(ctx context.Context, userGoal string, tools []model.ToolSpec, model model.Model) (*Response, error) {
-    // 创建最简单的 ReACT 循环
+    // Create a minimal ReAct loop.
     runner := react.Runner{
         Model:        model,
         Registry:     buildRegistry(tools, e.AllowedTools),
@@ -457,10 +457,10 @@ func (e *EmergencyExecutor) Execute(ctx context.Context, userGoal string, tools 
         },
     }
     
-    systemPrompt := `你是一个助手。
-如果有可用工具,使用它们获取信息。
-如果没有工具或工具无法完成任务,根据已知信息回答或说明无法完成。
-不要编造信息。`
+    systemPrompt := `You are an assistant.
+Use available tools to gather information.
+If tools are unavailable or insufficient, answer from known facts or explain why you cannot complete the task.
+Never invent information.`
     
     messages := []model.Message{
         {Role: model.RoleSystem, Content: systemPrompt},
@@ -477,32 +477,32 @@ func (e *EmergencyExecutor) Execute(ctx context.Context, userGoal string, tools 
         Outcome:  contract.OutcomeDegraded,
         Warnings: []contract.Warning{{
             Code:    "EMERGENCY_EXECUTION",
-            Message: "计划生成失败,使用应急执行模式",
+            Message: "Plan generation failed. Using emergency execution.",
         }},
     }, nil
 }
 ```
 
-## 配置与控制
+## Configuration and controls
 
 ```go
 // config.go
 type StabilityConfig struct {
-    // 启用哪些层级
+    // Enabled layers
     EnableRuleFixer      bool
     EnableSimplifier     bool
     EnableEmergency      bool
     
-    // 每层重试次数
+    // Retries per layer
     RuleFixerAttempts    int
     LLMRepairAttempts    int
     SimplificationLevels int
     
-    // 降级控制
+    // Fallback controls
     AllowPartialSuccess  bool
     AllowDegradedMode    bool
     
-    // 预算控制
+    // Budget controls
     MaxAgenticTools      int
     EmergencyToolLimit   int
 }
@@ -513,7 +513,7 @@ func DefaultStabilityConfig() StabilityConfig {
         EnableSimplifier:     true,
         EnableEmergency:      true,
         RuleFixerAttempts:    1,
-        LLMRepairAttempts:    1,  // 降低到1次
+        LLMRepairAttempts:    1,  // Reduce to one attempt
         SimplificationLevels: 2,
         AllowPartialSuccess:  true,
         AllowDegradedMode:    true,
@@ -530,7 +530,7 @@ func WithStability(config StabilityConfig) Option {
 }
 ```
 
-## 可观测性增强
+## Observability improvements
 
 ```go
 // observe/stability_events.go
@@ -554,14 +554,14 @@ type StabilityMetrics struct {
 }
 ```
 
-## 完整执行流程
+## End-to-end execution
 
 ```go
-// agent.go - 集成所有层级
+// agent.go integrates all layers.
 func (r *runtime) RunWithStability(ctx context.Context, req Request, opts ...RunOption) (*Response, error) {
     tools := r.registry.ModelSpecs()
     
-    // 层级 1: 智能 Planner
+    // Layer 1. Constraint-aware planning
     promptCtx := PromptContext{
         Tools:    tools,
         UserGoal: req.Input,
@@ -575,7 +575,7 @@ func (r *runtime) RunWithStability(ctx context.Context, req Request, opts ...Run
     
     initialPlan, planErr := planner.Plan(ctx, req.Input, tools)
     
-    // 层级 2: 规则修复
+    // Layer 2. Rule-based repair
     if planErr != nil {
         ruleFixer := &RuleFixer{
             Rules: []FixRule{
@@ -599,7 +599,7 @@ func (r *runtime) RunWithStability(ctx context.Context, req Request, opts ...Run
         }
     }
     
-    // 层级 3: LLM Repair (使用增强 prompt)
+    // Layer 3. LLM repair with targeted guidance
     if planErr != nil {
         var invalid *plan.StructuredOutputError
         if errors.As(planErr, &invalid) && invalid.Recoverable {
@@ -621,7 +621,7 @@ func (r *runtime) RunWithStability(ctx context.Context, req Request, opts ...Run
         }
     }
     
-    // 层级 4: 计划简化
+    // Layer 4. Plan simplification
     if planErr != nil {
         simplifier := &Simplifier{
             MaxAgenticTools:       5,
@@ -635,7 +635,7 @@ func (r *runtime) RunWithStability(ctx context.Context, req Request, opts ...Run
         }
     }
     
-    // 层级 5: 应急执行
+    // Layer 5. Emergency execution
     if planErr != nil {
         emergency := &EmergencyExecutor{
             AllowedTools: extractToolNames(tools),
@@ -645,30 +645,31 @@ func (r *runtime) RunWithStability(ctx context.Context, req Request, opts ...Run
         return emergency.Execute(ctx, req.Input, tools, r.cfg.model)
     }
     
-    // 正常执行计划
+    // Execute the plan normally.
     return r.executePlan(ctx, initialPlan, req, opts...)
 }
+```
 
-## 配置与控制
+## Configuration and controls
 
 ```go
 // config.go
 type StabilityConfig struct {
-    // 启用哪些层级
+    // Enabled layers
     EnableRuleFixer      bool
     EnableSimplifier     bool
     EnableEmergency      bool
     
-    // 每层重试次数
+    // Retries per layer
     RuleFixerAttempts    int
     LLMRepairAttempts    int
     SimplificationLevels int
     
-    // 降级控制
+    // Fallback controls
     AllowPartialSuccess  bool
     AllowDegradedMode    bool
     
-    // 预算控制
+    // Budget controls
     MaxAgenticTools      int
     EmergencyToolLimit   int
 }
@@ -689,52 +690,52 @@ func DefaultStabilityConfig() StabilityConfig {
 }
 ```
 
-## 实施计划
+## Implementation plan
 
-### 阶段 1: 基础设施 (1-2 天)
+### Phase 1. Infrastructure (1–2 days)
 
-**创建核心组件:**
-1. `plan/rule_fixer.go` - 规则修复框架
-2. `plan/fixes/schemaless.go` - Schema-less 修复
-3. `plan/fixes/budget.go` - 预算修复
-4. `plan/prompt_builder.go` - 动态 Prompt 构建
+**Core components**
+1. `plan/rule_fixer.go` implements the repair framework.
+2. `plan/fixes/schemaless.go` handles missing schemas.
+3. `plan/fixes/budget.go` corrects budgets.
+4. `plan/prompt_builder.go` builds prompts dynamically.
 
-**验收**: Schema-less 案例通过,规则修复成功率 >70%
+**Acceptance requires** passing the missing-schema case and repairing over 70% of cases with rules.
 
-### 阶段 2: 降级策略 (1-2 天)
+### Phase 2. Fallback strategies (1–2 days)
 
-**创建降级组件:**
-1. `plan/simplifier.go` - 计划简化器
-2. `plan/emergency.go` - 应急执行器
-3. 集成到 `agent.go` 主流程
+**Fallback components**
+1. `plan/simplifier.go` simplifies plans.
+2. `plan/emergency.go` implements emergency execution.
+3. Integrate both into the main flow in `agent.go`.
 
-**验收**: 整体成功率(含降级) >95%
+**Acceptance requires** overall success above 95%, including fallbacks.
 
-### 阶段 3: 集成测试 (1 天)
+### Phase 3. Integration testing (1 day)
 
-**测试覆盖:**
-- Schema-less 工具链
-- 复杂预算约束
-- 循环依赖
-- 端到端集成
+**Coverage**
+- Tool chains without schemas
+- Complex budget constraints
+- Dependency cycles
+- End-to-end integration
 
-**验收**: 所有测试通过,性能开销 <10%
+**Acceptance requires** all tests to pass with less than 10% performance overhead.
 
-## 成功指标
+## Success metrics
 
-| 指标 | 当前 | 目标 |
+| Metric | Baseline | Target |
 |------|------|------|
-| 整体成功率 | ~60% | >95% |
-| 初次规划成功率 | ~40% | >60% |
-| 降级执行率 | N/A | <15% |
-| P95 延迟增量 | - | <20% |
+| Overall success | About 60% | >95% |
+| Initial planning success | About 40% | >60% |
+| Fallback execution rate | N/A | <15% |
+| P95 latency increase | - | <20% |
 
-## 总结
+## Summary
 
-这个多层防御架构将系统从"脆弱的精准依赖"转变为"稳健的容错系统",在保留复杂任务编排能力的同时,大幅提升整体成功率。
+Layered recovery aims to increase overall success while preserving orchestration for complex tasks.
 
-核心优势:
-- **预防优先**: 智能 Prompt 减少错误产生
-- **快速修复**: 规则修复器处理已知模式
-- **必然兜底**: 降级路径保证基本可用
-- **渐进部署**: 分阶段灰度降低风险
+The design combines four measures.
+- Constraint-aware prompts help prevent errors.
+- Rules correct known patterns quickly.
+- Fallback paths preserve basic functionality.
+- Staged rollout limits deployment risk.

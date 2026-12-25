@@ -352,15 +352,17 @@ type simpleResumeState struct {
 }
 
 type complexResumeState struct {
-	Kind       string                 `json:"kind"`
-	Request    Request                `json:"request"`
-	Plan       plan.Plan              `json:"plan"`
-	Completed  []checkpointStepResult `json:"completed"`
-	Usage      model.Usage            `json:"usage,omitempty"`
-	ModelCalls int                    `json:"model_calls,omitempty"`
-	ToolCalls  int                    `json:"tool_calls,omitempty"`
-	Replans    int                    `json:"replans,omitempty"`
-	StartedAt  time.Time              `json:"started_at"`
+	Instructions instructionSnapshot    `json:"instructions,omitempty"`
+	Recovered    bool                   `json:"recovered,omitempty"`
+	Kind         string                 `json:"kind"`
+	Request      Request                `json:"request"`
+	Plan         plan.Plan              `json:"plan"`
+	Completed    []checkpointStepResult `json:"completed"`
+	Usage        model.Usage            `json:"usage,omitempty"`
+	ModelCalls   int                    `json:"model_calls,omitempty"`
+	ToolCalls    int                    `json:"tool_calls,omitempty"`
+	Replans      int                    `json:"replans,omitempty"`
+	StartedAt    time.Time              `json:"started_at"`
 }
 
 type checkpointStepResult struct {
@@ -501,7 +503,12 @@ func outcomeForActions(actions []contract.ActionReceipt) contract.RunOutcome {
 	return contract.OutcomeSuccess
 }
 
-func (r *runtime) agenticExecutor(cfg runConfig, registry *tool.Registry) exec.AgenticExecutor {
+func (r *runtime) agenticExecutor(cfg runConfig, registry *tool.Registry, recovered bool) exec.AgenticExecutor {
+	stage := InstructionExecutor
+	if recovered {
+		stage = InstructionRecovery
+	}
+	executorModel := cfg.instructions.wrap(cfg.model, stage)
 	return func(ctx context.Context, step exec.Step, input json.RawMessage) (exec.AgenticResult, error) {
 		allowed := make([]tool.Tool, 0)
 		seen := map[string]struct{}{}
@@ -535,7 +542,7 @@ func (r *runtime) agenticExecutor(cfg runConfig, registry *tool.Registry) exec.A
 				return true, nil
 			}
 		}
-		runner := react.Runner{Model: cfg.model, Registry: allowedRegistry, Budget: budget, Continuation: step.Continuation, Guard: react.Guard(func(ctx context.Context, spec tool.Spec) error {
+		runner := react.Runner{Model: executorModel, Registry: allowedRegistry, Budget: budget, Continuation: step.Continuation, Guard: react.Guard(func(ctx context.Context, spec tool.Spec) error {
 			if r.cfg.guard == nil {
 				return nil
 			}
@@ -674,6 +681,7 @@ func (r *runtime) Resume(ctx context.Context, req ResumeRequest, options ...RunO
 			return nil, fmt.Errorf("resume: decode complex state: %w", err)
 		}
 		state.ModelCalls, state.ToolCalls = value.Budget.ModelCalls, value.Budget.ToolCalls
+		runCfg.instructions = state.Instructions
 		runCfg.counter.usage = state.Usage
 		runCfg.model = r.withExtensionTime(ctx, state.Request, runCfg.model, registry)
 		ctx = r.extensionContext(ctx, state.Request, runCfg, value.RunID)
@@ -848,7 +856,7 @@ func (r *runtime) resumeComplex(ctx context.Context, checkpointValue *checkpoint
 			return nil
 		}
 		return r.cfg.guard(ctx, value.Spec())
-	}, Confirm: r.cfg.confirm, Agentic: r.agenticExecutor(runCfg, registry), Observe: func(event policy.Event) {
+	}, Confirm: r.cfg.confirm, Agentic: r.agenticExecutor(runCfg, registry, state.Recovered), Observe: func(event policy.Event) {
 		r.emit(observe.Event{Type: event.Type, RunID: checkpointValue.RunID, PlanVersion: state.Plan.Version, ToolID: event.ToolID, Attempt: event.Attempt, Data: map[string]any{"fallback": event.Fallback, "error_kind": event.ErrorKind, "error": errString(event.Err)}})
 	}}
 	results, err := scheduler.Run(ctx, execution, nil)
@@ -856,7 +864,7 @@ func (r *runtime) resumeComplex(ctx context.Context, checkpointValue *checkpoint
 	unsafeReplay := hasAmbiguousAction(results) || failedAfterWrite(results)
 	if pending, ok := confirmationPending(results); ok && !unsafeReplay {
 		modelCalls, usage := counter.snapshot()
-		next := complexResumeState{Kind: "complex", Request: state.Request, Plan: state.Plan, Completed: persistStepResults(results, pending.StepID), Usage: usage, ModelCalls: modelCalls, Replans: state.Replans, StartedAt: state.StartedAt}
+		next := complexResumeState{Instructions: state.Instructions, Recovered: state.Recovered, Kind: "complex", Request: state.Request, Plan: state.Plan, Completed: persistStepResults(results, pending.StepID), Usage: usage, ModelCalls: modelCalls, Replans: state.Replans, StartedAt: state.StartedAt}
 		id, saveErr := r.saveComplexCheckpoint(ctx, registry, checkpointValue.RunID, next, pending)
 		if saveErr != nil {
 			return complexCheckpointFailure(ctx, checkpointValue.RunID, results, usage), saveErr
@@ -914,7 +922,7 @@ func (r *runtime) resumeComplex(ctx context.Context, checkpointValue *checkpoint
 	if err := model.ValidateCapabilities(counter.Capabilities(), input, false); err != nil {
 		return nil, err
 	}
-	final, err := runCfg.model.Generate(ctx, input)
+	final, err := runCfg.instructions.wrap(runCfg.model, InstructionFinal).Generate(ctx, input)
 	if err != nil {
 		return nil, fmt.Errorf("final composer: %w", err)
 	}
@@ -1049,8 +1057,12 @@ func (r *runtime) run(ctx context.Context, req Request, options ...RunOption) (r
 			req.Metadata[key] = value
 		}
 	}
+	ctx = contextWithMetadata(ctx, req.Metadata)
+	if err := runCfg.loadInstructions(ctx, req); err != nil {
+		return nil, err
+	}
 	runCfg.model = r.withExtensionTime(ctx, req, runCfg.model, registry)
-	ctx = r.extensionContext(contextWithMetadata(ctx, req.Metadata), req, runCfg, runID)
+	ctx = r.extensionContext(ctx, req, runCfg, runID)
 	r.emit(observe.Event{Type: "run.started", RunID: runID, Data: map[string]any{"input_length": len(req.Input)}})
 	if req.Mode == nil {
 		intent, routeErr := r.routeRequest(ctx, req.Input, registry.ModelSpecs())
@@ -1075,11 +1087,7 @@ func (r *runtime) run(ctx context.Context, req Request, options ...RunOption) (r
 		r.emit(observe.Event{Type: eventType, RunID: runID, Data: map[string]any{"error": errString(err)}})
 		return resp, err
 	}
-	msgs := append([]model.Message{}, req.Messages...)
-	if r.cfg.systemPrompt != "" {
-		msgs = append([]model.Message{{Role: model.RoleSystem, Content: r.cfg.systemPrompt}}, msgs...)
-	}
-	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: req.Input})
+	msgs := runCfg.instructions.inject(InstructionExecutor, r.requestMessages(req))
 	input := model.ModelInput{Messages: msgs, Tools: registry.ModelSpecs(), ToolChoice: runCfg.toolChoice, ResponseFormat: runCfg.responseFormat, Options: cloneMetadata(runCfg.modelOptions)}
 	if err := model.ValidateCapabilities(runCfg.model.Capabilities(), input, false); err != nil {
 		return nil, err
@@ -1199,6 +1207,11 @@ func (r *runtime) runComplex(ctx context.Context, req Request, runID string, reg
 		modelPlanner.Trace = r.plannerTrace("planner", runID, 0)
 		p = modelPlanner
 	}
+	if mp, ok := p.(*plan.ModelPlanner); ok && len(runCfg.instructions) > 0 {
+		local := *mp
+		local.Model = runCfg.instructions.wrap(mp.Model, InstructionPlanner)
+		p = &local
+	}
 	r.emit(observe.Event{Type: "planner.started", RunID: runID, Details: map[string]any{"request": req.Input, "tools": model.PlanningToolCatalog(registry.ModelSpecs())}})
 
 	// 创建规则修复器
@@ -1310,7 +1323,7 @@ func (r *runtime) runComplex(ctx context.Context, req Request, runID string, reg
 				return nil
 			}
 			return r.cfg.guard(ctx, value.Spec())
-		}, Confirm: r.cfg.confirm, Agentic: r.agenticExecutor(runCfg, registry)}
+		}, Confirm: r.cfg.confirm, Agentic: r.agenticExecutor(runCfg, registry, recovered)}
 		// Let the scheduler resolve inputs so bindings can use evidence from
 		// completed dependency steps.
 		results, err = scheduler.Run(ctx, execution, nil)
@@ -1338,7 +1351,7 @@ func (r *runtime) runComplex(ctx context.Context, req Request, runID string, reg
 			toolCalls = runCfg.ledger.Snapshot().ToolCalls
 			resp := &Response{RunID: runID, Suspended: true, Outcome: contract.OutcomeSuspended, Actions: []contract.ActionReceipt{*pending.Action}, Warnings: []contract.Warning{{Code: "CONFIRMATION_REQUIRED", Message: pending.Action.Message, StepID: pending.StepID}}, Usage: totalUsage, Stats: contract.RunStats{ModelCalls: modelCalls, ToolCalls: toolCalls, SuccessfulTools: successful, FailedTools: failed, Retries: retries, Fallbacks: fallbacks, PlanSteps: len(semantic.Steps), Batches: len(execution.Batches), Replans: replans, PromptTokens: totalUsage.PromptTokens, CompletionTokens: totalUsage.CompletionTokens, TotalTokens: totalUsage.TotalTokens, Duration: time.Since(started)}}
 			if r.cfg.checkpointStore != nil {
-				state := complexResumeState{Kind: "complex", Request: req, Plan: semantic, Completed: persistStepResults(results, pending.StepID), Usage: totalUsage, ModelCalls: modelCalls, Replans: replans, StartedAt: started}
+				state := complexResumeState{Instructions: runCfg.instructions, Recovered: recovered, Kind: "complex", Request: req, Plan: semantic, Completed: persistStepResults(results, pending.StepID), Usage: totalUsage, ModelCalls: modelCalls, Replans: replans, StartedAt: started}
 				id, saveErr := r.saveComplexCheckpoint(ctx, registry, runID, state, pending)
 				if saveErr != nil {
 					return complexCheckpointFailure(ctx, runID, results, totalUsage), saveErr
@@ -1373,6 +1386,11 @@ func (r *runtime) runComplex(ctx context.Context, req Request, runID string, reg
 			modelReplanner.DisableOutputTool = r.cfg.plannerRecovery.DisableOutputTool
 			modelReplanner.Trace = r.plannerTrace("replan", runID, semantic.Version)
 			rp = modelReplanner
+		}
+		if mp, ok := rp.(*plan.ModelReplanner); ok && len(runCfg.instructions) > 0 {
+			local := *mp
+			local.Model = runCfg.instructions.wrap(mp.Model, InstructionReplan)
+			rp = &local
 		}
 		replanInput := plan.Input{Original: semantic, Failure: err.Error(), Tools: registry.ModelSpecs()}
 		r.emit(observe.Event{Type: "replan.started", RunID: runID, PlanVersion: semantic.Version, Data: map[string]any{"error": err.Error()}, Details: map[string]any{"request": map[string]any{"original": semantic, "failure": err.Error(), "tools": model.PlanningToolCatalog(replanInput.Tools)}}})
@@ -1496,7 +1514,7 @@ func (r *runtime) runComplex(ctx context.Context, req Request, runID string, reg
 	finalInput := model.ModelInput{Messages: []model.Message{{Role: model.RoleSystem, Content: "Answer using only the structured execution facts. step_id is only a plan node name and must never be described as a tool. tool_id is the only executed tool identity. A write action is complete only when status is success and it has a successful receipt. Never infer a missing or unknown value as false."}, {Role: model.RoleUser, Content: string(evidenceJSON)}}, ResponseFormat: runCfg.responseFormat, Options: cloneMetadata(runCfg.modelOptions)}
 	finalInput.Messages = append(r.requestMessages(req), finalInput.Messages...)
 	r.emit(observe.Event{Type: "final_composer.started", RunID: runID, Details: map[string]any{"messages": finalInput.Messages}})
-	final, err := runCfg.model.Generate(ctx, finalInput)
+	final, err := runCfg.instructions.wrap(runCfg.model, InstructionFinal).Generate(ctx, finalInput)
 	if err != nil {
 		return nil, fmt.Errorf("final composer: %w", err)
 	}
@@ -1841,6 +1859,11 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 	}
 	ctx = contextWithMetadata(ctx, req.Metadata)
 	runCtx = contextWithMetadata(runCtx, req.Metadata)
+	if err := runCfg.loadInstructions(runCtx, req); err != nil {
+		runCfg.skills.finish()
+		cancel()
+		return nil, err
+	}
 	runCfg.model = r.withExtensionTime(runCtx, req, runCfg.model, registry)
 	mode := req.Mode
 	if mode == nil {
@@ -1859,11 +1882,7 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 		owned = false
 		return newAsyncRunStream(runCtx, r, req, runCfg, registry, func() { cancel(); r.done() }), nil
 	}
-	msgs := append([]model.Message{}, req.Messages...)
-	if r.cfg.systemPrompt != "" {
-		msgs = append([]model.Message{{Role: model.RoleSystem, Content: r.cfg.systemPrompt}}, msgs...)
-	}
-	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: req.Input})
+	msgs := runCfg.instructions.inject(InstructionExecutor, r.requestMessages(req))
 	streamInput := model.ModelInput{Messages: msgs, Tools: registry.ModelSpecs(), ToolChoice: runCfg.toolChoice, ResponseFormat: runCfg.responseFormat, Options: cloneMetadata(runCfg.modelOptions)}
 	if err := model.ValidateCapabilities(runCfg.model.Capabilities(), streamInput, true); err != nil {
 		cancel()

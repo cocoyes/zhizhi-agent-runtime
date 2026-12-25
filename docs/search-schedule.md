@@ -1,10 +1,10 @@
-# 智能搜索与定时任务
+# Smart search and scheduled tasks
 
-两项能力都按需启用。应用继续使用现有的 `Agent.Run`、`Stream` 和业务工具。初始化时选择模型、工具、搜索服务和存储。任务创建工具接受名称、单次执行指令、可选的时间规则和结束条件。
+Both features are opt-in. Applications keep using `Agent.Run`, `Stream` and their own tools. Choose the model, tools, search provider and storage at initialization. The task creation tool takes a name, instructions for one run, an optional schedule and optional end conditions.
 
-## 最小接入
+## Getting started
 
-下面的函数可放进已有应用。传入支持工具调用的模型和 Tavily API Key。启动后保持 Agent 存活，应用退出时调用 `agent.Close(ctx)`。
+Add this function to your application and supply a model with tool calling and a Tavily API key. Keep the Agent alive until shutdown, then call `agent.Close(ctx)`.
 
 ```go
 package assistant
@@ -51,7 +51,7 @@ func NewAssistant(m model.Model, key string, store schedule.Store) (zhizhi.Agent
 resp, err := agent.Run(ctx, zhizhi.Request{
     UserID: "tenant-a/user-42",
     SessionID: "chat-7",
-    Input: "每天早上九点整理过去 24 小时的 AI 新闻，中文回答，附来源，不要重复。",
+    Input: "Every day at 9 AM, summarize AI news from the past 24 hours in English. Cite sources and avoid duplicates.",
     Metadata: map[string]any{
         "timezone": "Asia/Shanghai", "city": "Shanghai",
         "country": "CN", "language": "zh-CN",
@@ -59,51 +59,51 @@ resp, err := agent.Run(ctx, zhizhi.Request{
 })
 ```
 
-宿主从认证信息中提供全局唯一的 UserID。访问任务按用户隔离，SessionID 仅标识来源会话。任务工具缺少用户身份时拒绝操作。回调中的 `r.Snapshot.SessionID` 和 `r.Snapshot.UserID` 可用于投递。框架不写入应用的聊天记录。
+Supply a globally unique UserID from authenticated identity. Task access is isolated by user. SessionID identifies the originating conversation. Task tools reject requests without a user identity. Use `r.Snapshot.SessionID` and `r.Snapshot.UserID` in callbacks for delivery. The framework leaves application chat history untouched.
 
-## 当前时间
+## Current time
 
-启用搜索或任务工具时，框架会在每次运行时给系统提示追加当前日期和时间，格式为 `YYYY-MM-DD HH:MM:SS`。同一次运行中的多轮搜索共享这个时间，后台任务每次触发时重新取值。无需手动拼接时间。已有的时区配置用于计算当地时间，系统提示中不显示星期或时区。没有配置时使用 UTC。
+When search or task tools are enabled, the runtime appends the current local date and time to the system prompt in `YYYY-MM-DD HH:MM:SS` format. Search rounds in a run share this value. Each background trigger gets a fresh timestamp. No manual prompt changes are needed. The configured time zone defaults to UTC. The prompt omits the weekday and zone name.
 
-## 搜索
+## Search
 
-`smart_search` 返回查询、去重后的证据和警告，外层模型组织答案。位置提示仅从 `country`、`region`、`city`、`language` 提取。Auto 和 Deep 的英文规划提示词优先使用请求明确指定的地点，新闻查询通过搜索词表达地区。Tavily 适配器仅在通用搜索中传入国家参数。Fast 直接提交查询和语言提示，适用于已改写的搜索词。
+`smart_search` returns queries, deduplicated evidence and warnings for the outer model to compose an answer. Location hints come only from `country`, `region`, `city` and `language`. Auto and Deep use English planning prompts that prioritize explicit locations in the request. News queries encode the region in search terms. The Tavily adapter sends a country parameter only for general searches. Fast sends the query and language hint directly and works well for queries already rewritten.
 
-| 模式 | 默认轮数 | 默认请求上限 | 策略 |
+| Mode | Default rounds | Default request cap | Strategy |
 | --- | ---: | ---: | --- |
-| Auto | 2 | 6 | 独立查询并发，下一轮用已有证据补缺 |
-| Fast | 1 | 1 | 无规划模型调用 |
-| Deep | 4 | 12 | 多轮补查，Tavily 使用 advanced |
+| Auto | 2 | 6 | Run independent queries concurrently and fill evidence gaps in the next round |
+| Fast | 1 | 1 | Skip the planning model |
+| Deep | 4 | 12 | Follow up over several rounds using Tavily advanced search |
 
-默认每轮至多 4 个请求，并发上限 3，每次最多 5 条结果，总超时 30 秒。`search.Config` 可调整这些限制和 `Prompt`。默认规划使用本次运行的模型、调用预算和中间件。显式传入 `search.Config.Model` 时由业务方管理独立模型的费用和限额。自定义 `search.Provider` 需要响应 context 取消并支持并发。独立调用可使用 `search.New(cfg)` 和 `engine.Search(ctx, request, metadata, observer)`。搜索请求会发往提供商，避免将敏感数据写入问题。
+Defaults allow four requests per round, three concurrent requests, five results per request and 30 seconds overall. Adjust these limits and `Prompt` in `search.Config`. Planning shares the run model, call budget and middleware by default. When setting `search.Config.Model`, manage its costs and limits separately. Custom `search.Provider` implementations must support concurrency and context cancellation. For standalone use, call `search.New(cfg)` and `engine.Search(ctx, request, metadata, observer)`. Queries go to the provider, so exclude sensitive data.
 
-## 工具与调度
+## Tools and schedules
 
-前台自动注册 `task_create`、`task_list`、`task_get`、`task_update`、`task_pause`、`task_resume`、`task_cancel`、`task_run`、`task_history`。后台隐藏这些管理工具，提供 `task_memory_get` 和 `task_memory_set`。框架维护上次执行时间、成功时间和计数，业务记忆先暂存，成功后提交。后台复用初始化注册的工具、MCP、Skill、审批与复杂规划。请求级工具和临时权限不会持久化。建议通过 `WithScheduledToolFilter` 配置后台白名单，在 Guard 中使用 `zhizhi.TaskFromContext(ctx)` 核验执行身份。
+Foreground sessions register `task_create`, `task_list`, `task_get`, `task_update`, `task_pause`, `task_resume`, `task_cancel`, `task_run` and `task_history`. Background runs hide management tools and expose `task_memory_get` and `task_memory_set`. The framework tracks the last run, last success and counts. It stages application memory and commits it on success. Background runs reuse tools registered at initialization, MCP, Skills, approvals and complex planning. Request-scoped tools and temporary permissions do not persist. Set a background allowlist with `WithScheduledToolFilter` and verify the execution identity in a Guard using `zhizhi.TaskFromContext(ctx)`.
 
-时间规则支持 `interval`、`daily`、`weekly`、`once`、`cron`。每周的 0 表示星期日。Cron 使用五段表达式。一次性任务支持 RFC3339、本地时间、today/tomorrow 配合 HH:MM 或相对秒数。时区依次取规则、Metadata、调度器配置、UTC。容器需要具备 IANA 时区数据。省略规则使用默认间隔，首次触发在一个间隔后。固定间隔按经过的秒数计算，每天和每周按当地日历计算。
+Supported rules include `interval`, `daily`, `weekly`, `once` and five-field `cron`. Sunday is day zero. One-time tasks accept RFC3339, local time, today or tomorrow with HH:MM, or a relative delay in seconds. Zone precedence is rule, Metadata, scheduler configuration, then UTC. Containers need IANA time zone data. Omitting the rule schedules the first run after one default interval. Intervals use elapsed seconds. Daily and weekly rules follow the local calendar.
 
-### 限制次数和截止时间
+### Run limits and deadlines
 
-例如用户要求“每隔 10 分钟搜索一次 Go 发布动态，共 5 次”，模型可以向 `task_create` 传入以下参数。
+For a request to check Go releases every ten minutes for five runs, the model can send these arguments to `task_create`.
 
 ```json
 {
-  "name": "Go 发布动态",
-  "instruction": "搜索最新的 Go 发布公告，列出新增内容和官方链接。",
+  "name": "Go release updates",
+  "instruction": "Find the latest Go release announcements. List new features and official links.",
   "schedule": {"type": "interval", "interval_seconds": 600},
   "max_runs": 5
 }
 ```
 
-- `max_runs` 是任务自创建起允许的自动执行总次数。省略或创建时传 0 表示不限。每次成功领取自动执行时计一次，失败或中断也计入。手动运行、审批恢复不消耗额外次数，停机期间合并补跑只计一次。
-- `expires_at` 是可选的 RFC3339 截止时间，例如 `2030-06-01T18:00:00+08:00`。到达该时刻后不会启动新的执行。已开始的执行可以完成，包括等待审批的执行。暂停期间也会到期。
-- 任一条件达到后，调度器将没有在途执行的任务标记为 `completed`，清空下次执行时间，保留记忆和历史。用 `task_get` 或 `task_list` 查看 `scheduled_run_count`。若已经执行 2 次，想再执行 3 次，应设置 `max_runs: 5`。
-- `task_update` 省略的限制保持不变。传 `max_runs: 0` 取消次数限制，传 `clear_expires_at: true` 取消截止时间。Go 侧使用 `schedule.Definition.MaxRuns` 和 `ExpiresAt` 设置限制，更新时用 `ClearMaxRuns` 和 `ClearExpiresAt` 显式清除。
+- `max_runs` limits automatic runs over the lifetime of a task. Omit it or set zero at creation for unlimited runs. Each successful automatic claim counts, including failed and interrupted executions. Manual runs and approval resumes consume no extra runs. A consolidated catch-up counts once.
+- `expires_at` is an optional RFC3339 deadline such as `2030-06-01T18:00:00+08:00`. No new execution starts at or after the deadline. Existing runs, including those waiting for approval, may finish. Paused tasks can expire.
+- Once either limit is reached and no run remains in flight, the scheduler marks the task `completed`, clears its next run time and retains memory and history. Check `scheduled_run_count` using `task_get` or `task_list`. After two runs, set `max_runs: 5` to allow three more.
+- `task_update` preserves omitted limits. Use `max_runs: 0` to remove the count limit and `clear_expires_at: true` to remove the deadline. In Go, set `schedule.Definition.MaxRuns` and `ExpiresAt` and clear them explicitly with `ClearMaxRuns` and `ClearExpiresAt`.
 
-### 调度器生命周期
+### Scheduler lifecycle
 
-`WithSchedule` 自动启动并随 Agent 关闭。需要自行管理生命周期时，改用以下方式，按示例逆序释放。一个 Scheduler 绑定一个执行器。独立使用 `schedule.New` 时可直接配置 `Executor`。
+`WithSchedule` starts the scheduler automatically and shuts it down with the Agent. For manual lifecycle management, use the following pattern and release resources in reverse order. Each Scheduler binds to one executor. Standalone `schedule.New` accepts an `Executor` directly.
 
 ```go
 s, err := schedule.New(schedule.Config{Store: store})
@@ -115,11 +115,11 @@ if err := s.Start(serviceCtx); err != nil { return err }
 defer s.Close(context.Background())
 ```
 
-自动模式通过 `s, ok := zhizhi.SchedulerOf(agent)` 获取调度器。`s.Get(ctx, userID, taskID)` 验证所有权。`s.Store()` 和 `s.EventStore()` 是宿主用的底层接口，直接查询 History、Run 或 Events 之前须核对所属任务和用户。
+In automatic mode, obtain the scheduler with `s, ok := zhizhi.SchedulerOf(agent)`. `s.Get(ctx, userID, taskID)` verifies ownership. The host must verify the task and user before querying History, Run or Events directly through `s.Store()` or `s.EventStore()`.
 
-## 由应用选择存储
+## Choosing storage
 
-框架内置 `schedule.NewMemoryStore()`，不连接数据库，也不创建表。应用可以将已有数据库、键值存储或内部服务封装为 [schedule.Store](../schedule/store.go)。应用自行管理数据模型、连接、迁移、加密和清理。任务与执行记录需要一起提交，过程事件可以独立保存。
+The built-in `schedule.NewMemoryStore()` requires no database or tables. Applications can implement [schedule.Store](../schedule/store.go) over a database, key-value store or internal service. The host manages data models, connections, migrations, encryption and cleanup. Commit tasks and run records together. Events may use separate storage.
 
 ```go
 func TaskOptions(tasks schedule.Store, events schedule.EventStore) zhizhi.Option {
@@ -130,24 +130,24 @@ func TaskOptions(tasks schedule.Store, events schedule.EventStore) zhizhi.Option
 }
 ```
 
-| 注入方式 | 任务与执行历史 | 过程事件 |
+| Configuration | Tasks and run history | Events |
 | --- | --- | --- |
-| 两个字段都省略 | 内存 | 同一内存实例 |
-| 仅提供 Store，且它实现 EventStore | 应用存储 | 同一应用存储 |
-| 仅提供 Store，且它未实现 EventStore | 应用存储 | 进程内存，重启后丢失 |
-| 显式提供 EventStore | 配置的 Store 或默认内存 | 指定的事件存储 |
+| Both fields omitted | Memory | Same memory store |
+| Only Store, implementing EventStore | Application store | Same application store |
+| Only Store, without EventStore | Application store | Process memory, lost on restart |
+| Explicit EventStore | Configured Store or default memory | Specified event store |
 
-### 实现约定
+### Implementation contract
 
-- `Task`、`Run` 查不到数据时返回 `schedule.ErrNotFound`。`List` 按完整用户 ID 精确匹配，稳定分页。`History` 按任务查询，最近开始的运行排在前面。返回独立快照，避免共享可变引用。
-- `Ready` 只读，条件见 `Task.ReadyAt`。返回待触发的活动任务、达到结束条件且无在途执行的活动或暂停任务，以及任何状态下租约已过期的任务。自定义存储应持久化 `MaxRuns`、`ExpiresAt`、`ScheduledRunCount`，并在领取任务时原子保存计数。旧记录缺失这些字段时按不限次数、无截止时间、已计 0 次处理。
-- `Commit(ctx, next, run, insertRun)` 原子保存任务和可选执行记录。版本 1 创建，更新要求旧版本等于 `next.Version - 1`。`run == nil` 仅修改任务。插入运行时对执行 ID 及任务 ID 与触发标识的组合分别保证唯一，更新时保持这两项身份不变。冲突返回 `schedule.ErrConflict` 并撤销本次全部变更。可用事务或支持原子比较更新的存储实现。
-- `Append` 按运行 ID 追加正数递增序号，重复或倒序返回 `schedule.ErrConflict`。恢复执行时首条可见事件的序号可能大于 1。`Events` 按序号升序读取严格大于游标的记录。
-- 调度器关闭时不会关闭宿主的存储连接。跨进程恢复完整历史时，任务和事件都需要持久化。
+- `Task` and `Run` return `schedule.ErrNotFound` for missing records. `List` matches the complete user ID with stable pagination. `History` lists runs by task, most recently started first. Return independent snapshots without shared mutable references.
+- `Ready` is read-only. Follow `Task.ReadyAt` to return due active tasks, active or paused tasks that reached an end condition without an in-flight run, and tasks in any state with expired leases. Persist `MaxRuns`, `ExpiresAt` and `ScheduledRunCount` and save the count atomically when claiming. Legacy records default to unlimited runs, no deadline and zero prior runs.
+- `Commit(ctx, next, run, insertRun)` atomically saves a task and optional run. Creation uses version 1. Updates require the previous version to equal `next.Version - 1`. A nil run changes only the task. Enforce uniqueness of both the run ID and the task ID plus trigger key on insert. Preserve both identities on update. Roll back all changes on conflict and return `schedule.ErrConflict`. Use transactions or atomic compare-and-set.
+- `Append` requires positive, increasing sequence numbers per run. Duplicates or reversals return `schedule.ErrConflict`. The first visible event after resume may have a sequence above one. `Events` returns records strictly after the cursor in ascending sequence order.
+- Scheduler shutdown leaves host storage connections open. Persist tasks and events to recover full history across processes.
 
-### 验证外部实现
+### Testing external implementations
 
-在应用的测试中引入 `github.com/cocoyes/zhizhi-agent-runtime/schedule/storetest`，将示例工厂换成自己的实现。测试会写入样例数据，请为每个工厂提供独立空存储。
+Import `github.com/cocoyes/zhizhi-agent-runtime/schedule/storetest` in your tests and replace the example factory with your implementation. Tests write sample records, so each factory must return an independent empty store.
 
 ```go
 func TestStore(t *testing.T) {
@@ -156,11 +156,11 @@ func TestStore(t *testing.T) {
 }
 ```
 
-## 调度和恢复
+## Scheduling and recovery
 
-- 默认内存存储在进程退出后丢失。复用同一 Store 可重启调度器。启动时读取到期任务及过期租约，之后默认每秒查询，未来任务和历史按需加载。
-- 默认 5 个并发执行位，超时 10 分钟。同一任务不重叠。停机错过的多次触发合并执行一次，手动运行不改变下次计划。暂停和取消影响未来触发。修改任务只影响后续运行。
-- 领取任务时原子更新版本并插入唯一触发记录。执行租约到期后标记中断，避免自动重放可能产生外部副作用的操作。宿主仍需为写工具提供幂等性。多个实例共用任务存储时应具有等价的能力和权限。
-- 审批暂停后，由宿主核验审批人并调用 `s.Decide(ctx, userID, runID, approved)`。跨进程审批还需配置持久化的 Runtime checkpoint store，并保持工具目录兼容。
-- OnEvent 在事件写入后触发，OnResult 在运行状态保存后触发，包括暂停。OnError 接收调度和存储错误。回调同步执行，可能由多个工作线程并发调用。耗时投递请交给业务队列。回调不提供可靠消息投递保证。
-- 用 `PersistMetadata` 只保留业务所需字段。Metadata 和记忆使用 JSON 值，精确的大整数 ID 建议用字符串。常见凭据字段会脱敏，自由文本仍可能含隐私。事件记录可见输入、模型回答、工具调用和搜索过程，不存储内部推理。宿主负责访问控制、加密和历史清理，默认不自动删除历史。
+- Default in-memory data disappears on process exit. Reuse the same Store to restart a scheduler. Startup loads due tasks and expired leases. Polling defaults to once per second. Future tasks and history load on demand.
+- Defaults allow five concurrent executions and a ten-minute timeout. Runs of the same task never overlap. Missed triggers coalesce into one run. Manual runs preserve the next scheduled time. Pausing, cancellation and edits affect future triggers.
+- Claims atomically update the version and insert a unique trigger record. Expired execution leases mark runs interrupted to avoid replaying external side effects. Hosts must still implement idempotent writes. Instances sharing a store should have equivalent capabilities and permissions.
+- For suspended approvals, verify the approver and call `s.Decide(ctx, userID, runID, approved)`. Cross-process approval also requires a durable runtime checkpoint store and a compatible tool catalog.
+- OnEvent follows event persistence. OnResult follows run state persistence, including suspension. OnError receives scheduling and storage failures. Callbacks run synchronously and may execute concurrently on multiple workers. Queue slow deliveries in the application. Callbacks provide no delivery guarantee.
+- Limit retained fields with `PersistMetadata`. Metadata and memory use JSON values. Store large integer IDs as strings to preserve precision. Common credential fields are redacted, but free text may contain personal data. Events can include input, answers, tool calls and search activity. They exclude internal reasoning. Hosts manage access, encryption and cleanup. History has no automatic deletion by default.

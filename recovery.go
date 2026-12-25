@@ -195,7 +195,7 @@ func (r *runtime) initialRecovery(ctx context.Context, req Request, runID string
 	data := map[string]any{"strategy": "bounded_agentic", "reason_code": invalid.Kind, "allowed_tool_count": len(tools), "remaining_model_calls": remaining.ModelCalls, "remaining_tool_calls": remaining.ToolCalls}
 	r.emit(observe.Event{Type: "planner.recovery.started", RunID: runID, Data: data})
 	if len(tools) == 0 || maxTools == 0 {
-		runner := react.Runner{Model: cfg.model, Registry: tool.NewRegistry(), DisableTools: true, Budget: react.Budget{MaxModelCalls: 1, MaxIterations: 1}}
+		runner := react.Runner{Model: cfg.instructions.wrap(cfg.model, InstructionRecovery), Registry: tool.NewRegistry(), DisableTools: true, Budget: react.Budget{MaxModelCalls: 1, MaxIterations: 1}}
 		messages := append(r.requestMessages(req), model.Message{Role: model.RoleSystem, Content: "No tools have executed and tools are disabled. Answer only from the conversation or ask for missing information. Do not claim a lookup or write succeeded."})
 		result, err := runner.RunInput(ctx, model.ModelInput{Messages: messages, Options: cloneMetadata(cfg.modelOptions), ResponseFormat: cfg.responseFormat})
 		outcome := "answered"

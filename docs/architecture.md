@@ -1,15 +1,15 @@
-# 代码层级与包边界
+# Code structure and package boundaries
 
-本项目采用 Go 的“少量公共包 + `internal` 实现包”布局。目录数量不是独立目标；真正的目标是让顶层目录等同于稳定、可解释的用户编程面，并让运行时编排细节可以在不破坏调用方的前提下演进。
+The project uses a small set of public Go packages and keeps implementation details under `internal`. Top-level directories should describe a stable API that callers can understand while runtime orchestration evolves independently.
 
-## 分层
+## Layers
 
 ```text
-应用与示例
+Applications and examples
     ↓
-zhizhi（Agent 门面、配置、运行入口）
+zhizhi (Agent facade, configuration, entry points)
     ↓
-公共能力与扩展点
+Public capabilities and extension points
     ├── model / tool / plan
     ├── speech / adapter/speech
     ├── observe / middleware
@@ -18,64 +18,64 @@ zhizhi（Agent 门面、配置、运行入口）
     └── contract
     ↓
 internal
-    ├── runtime/exec       计划编译、依赖绑定与调度
-    ├── runtime/react      有界模型—工具循环
-    └── structuredoutput   结构化模型输出解码
+    ├── runtime/exec       Plan compilation, input binding and scheduling
+    ├── runtime/react      Bounded model and tool loop
+    └── structuredoutput   Structured model output decoding
 ```
 
-依赖只能向下。`internal` 可以依赖公共能力包，公共能力包不能依赖根包 `zhizhi`；只有 `eval` 这类面向调用方的测试工具可以以根包 API 为输入。适配器通过 `model`、`tool`、`middleware`、`contract` 等窄接口接入，不反向依赖 Agent 的具体实现。
+Dependencies flow downward. Internal packages can use public capability packages. Public capability packages must avoid importing the root `zhizhi` package. Caller-facing test utilities such as `eval` can consume the root API. Adapters use narrow interfaces from `model`, `tool`, `middleware` and `contract` to stay independent of the Agent implementation.
 
-## 顶层包为什么保留
+## Why these packages are public
 
-| 包 | 职责 | 保持公开的理由 |
+| Package | Responsibility | Reason for public access |
 | --- | --- | --- |
-| `model` | 模型协议和流 | 自定义模型适配器的必要接口 |
-| `speech` | 实时双工语音会话协议 | WebSocket 长连接与普通 LLM 请求生命周期不同，需要独立扩展点 |
-| `tool` | 工具、注册表、能力解析 | 业务工具的主要编程面 |
-| `plan` | 计划模型、规划与重规划 | 自定义 Planner/Replanner 的扩展点 |
-| `observe` | 事件与追踪 | 可观测性接入点 |
-| `middleware` | 各执行边界中间件 | 横切能力扩展点 |
-| `checkpoint` | 挂起状态和持久化接口 | 外部持久化实现需要导入 |
-| `policy` | 重试、回退和失败决策 | 业务安全策略需要定制 |
-| `route` | 请求模式选择 | 自定义路由器需要导入 |
-| `mcp` | MCP Provider 配置 | 用户直接配置和管理连接 |
-| `contract` | 跨包稳定 DTO | 避免核心包之间形成循环依赖 |
-| `adapter` | 第三方集成 | 隔离厂商 SDK 和可选依赖 |
-| `eval` | Agent 评测辅助 | 面向库调用者，而非运行时实现 |
+| `model` | Model protocol and streams | Custom model adapters implement these interfaces |
+| `speech` | Real-time duplex speech sessions | Persistent WebSocket connections need a separate lifecycle |
+| `tool` | Tools, registry and capability resolution | Applications use these APIs to define tools |
+| `plan` | Plan types, planning and replanning | Applications can supply planners and replanners |
+| `observe` | Events and traces | Integrations consume runtime telemetry |
+| `middleware` | Hooks at execution boundaries | Hosts can add cross-cutting behavior |
+| `checkpoint` | Suspended state and persistence interfaces | External stores implement these interfaces |
+| `policy` | Retries, fallbacks and failure decisions | Hosts customize safety policies |
+| `route` | Request mode selection | Hosts implement custom routers |
+| `mcp` | MCP provider configuration | Users configure and manage connections directly |
+| `contract` | Stable data types shared across packages | Shared definitions prevent import cycles |
+| `adapter` | Third-party integrations | Adapters isolate vendor SDKs and optional dependencies |
+| `eval` | Agent evaluation utilities | Library users run evaluations independently |
 
-不要新增 `common`、`utils`、`types`、`core` 之类按技术形态聚合的包。包应该按稳定业务职责命名；无法给出单一职责时，通常意味着它应留在使用方包内。
+Avoid generic packages such as `common`, `utils`, `types` and `core`. Name each package after one stable responsibility. If that responsibility is unclear, keep the code with its consumer.
 
-## 何时使用 `internal`
+## When to use `internal`
 
-满足下列任一条件时，默认放入 `internal`：
+Prefer `internal` whenever any of these conditions holds.
 
-- 只有根运行时或仓库内适配器使用；
-- 类型出现在实现流程中，但不应成为用户配置或扩展接口；
-- 预计会随调度算法、模型输出兼容策略或安全规则频繁演进；
-- 暴露后会迫使调用方理解 Agent 内部状态机。
+- Only the root runtime or in-repository adapters use the code.
+- A type describes an implementation step and has no place in public configuration or extension interfaces.
+- Scheduling algorithms, model compatibility measures or safety rules are likely to change frequently.
+- Exposing the code would require callers to understand the Agent state machine.
 
-反之，只有当外部调用方需要实现接口、构造值、读取稳定结果，或独立复用该能力时，才建立顶层包。不要仅为减少单文件长度而建包。
+Create a top-level package only when callers need to implement interfaces, construct values, read stable results or reuse a capability independently. Split long files within the same package when possible.
 
-## 本次归并
+## Package consolidation
 
-| 原路径 | 新路径 | 设计依据 |
+| Previous path | Current path | Rationale |
 | --- | --- | --- |
-| `planner`、`replan` | `plan` | 都属于计划生命周期，同一聚合边界 |
-| `resolve` | `internal/runtime/exec` | 输入绑定是执行器实现细节 |
-| `replay` | `observe` | 回放是观测数据的生命周期操作 |
-| `capability` | `tool` | 能力解析依赖并服务于工具注册表 |
-| `exec` | `internal/runtime/exec` | 调度器只由 Agent 门面驱动 |
-| `react` | `internal/runtime/react` | 循环预算和状态机是运行时机制 |
-| `security` | `mcp/security.go` | 当前只有 MCP 使用，不为单个辅助职责建包 |
-| `runtimeerr` | 根包 `errors.go` | 结构化错误是 Agent 的公开结果契约，通过 `zhizhi.RuntimeError` 暴露 |
+| `planner`, `replan` | `plan` | Both manage the plan lifecycle |
+| `resolve` | `internal/runtime/exec` | The executor owns input binding |
+| `replay` | `observe` | Replay operates on recorded observations |
+| `capability` | `tool` | The tool registry provides capability resolution |
+| `exec` | `internal/runtime/exec` | Only the Agent facade drives scheduling |
+| `react` | `internal/runtime/react` | The runtime owns loop budgets and state transitions |
+| `security` | `mcp/security.go` | MCP is the sole consumer of these helpers |
+| `runtimeerr` | Root `errors.go` | The Agent exposes structured errors through `zhizhi.RuntimeError` |
 
-## 新包评审清单
+## Review checklist for new packages
 
-新增一级目录前需同时回答：
+Before adding a top-level directory, answer all four questions.
 
-1. 外部调用方是否必须直接导入它？
-2. 它是否拥有独立且稳定的领域词汇，而不是若干辅助函数？
-3. 它能否通过窄接口与相邻包交互，且不会制造循环依赖？
-4. 未来修改它时，是否愿意承担公开 API 的兼容成本？
+1. Must external callers import the package directly?
+2. Does it have a stable vocabulary and a purpose beyond grouping helper functions?
+3. Can it interact with neighboring packages through narrow interfaces without introducing cycles?
+4. Are maintainers prepared to preserve public API compatibility as the package changes?
 
-任一答案是否定的，应优先放入现有包或 `internal`。
+If any answer is no, prefer an existing package or `internal`.
