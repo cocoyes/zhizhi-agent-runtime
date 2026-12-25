@@ -129,6 +129,7 @@ type RunIDGenerator func() (string, error)
 type AgentHandler func(context.Context, Request, ...RunOption) (*Response, error)
 type AgentMiddleware func(AgentHandler) AgentHandler
 type config struct {
+	domains domainCatalog
 	extensions
 	model                  model.Model
 	systemPrompt           string
@@ -1075,6 +1076,7 @@ func (r *runtime) run(ctx context.Context, req Request, options ...RunOption) (r
 			req.Mode = &mode
 		}
 	}
+	r.applyDomain(ctx, req, &runCfg)
 	if req.Mode != nil && *req.Mode == RunModeAgentComplex {
 		resp, err := r.runComplex(ctx, req, runID, registry, runCfg)
 		if resp != nil {
@@ -1094,9 +1096,8 @@ func (r *runtime) run(ctx context.Context, req Request, options ...RunOption) (r
 	}
 	var evidence []Evidence
 	var actions []contract.ActionReceipt
-	var usage model.Usage
+	modelCalls, usage := runCfg.counter.snapshot()
 	defer preserveRunFacts(ctx, runID, &response, &returnErr, &evidence, &actions, &usage)
-	modelCalls, _ := runCfg.counter.snapshot()
 	toolCalls := 0
 	successfulTools, failedTools := 0, 0
 	started := time.Now()
@@ -1878,6 +1879,7 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 			req.Mode = mode
 		}
 	}
+	r.applyDomain(runCtx, req, &runCfg)
 	if mode != nil && *mode == RunModeAgentComplex {
 		owned = false
 		return newAsyncRunStream(runCtx, r, req, runCfg, registry, func() { cancel(); r.done() }), nil
@@ -1887,6 +1889,11 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 	if err := model.ValidateCapabilities(runCfg.model.Capabilities(), streamInput, true); err != nil {
 		cancel()
 		return nil, err
+	}
+	var priorUsage model.Usage
+	// With skills, skillUsage already adds non-streaming model usage at delivery.
+	if runCfg.selectDomain && runCfg.skills == nil {
+		_, priorUsage = runCfg.counter.snapshot()
 	}
 	s, err := runCfg.model.Stream(runCtx, streamInput)
 	if err != nil {
@@ -1913,7 +1920,7 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 		runCfg.skills.runID = runID
 	}
 	owned = false
-	return &eventStream{stream: s, runtime: r, model: runCfg.model, registry: registry, input: streamInput, calls: make(map[int]model.ToolCallRequest), runID: runID, request: req, modelCalls: 1, started: time.Now(), pending: []Event{{Type: EventRunStarted, RunID: runID}, {Type: EventModelStarted, RunID: runID}}, ctx: runCtx, cancel: cancel, onDone: onDone}, nil
+	return &eventStream{stream: s, runtime: r, model: runCfg.model, registry: registry, input: streamInput, calls: make(map[int]model.ToolCallRequest), runID: runID, request: req, modelCalls: 1, usage: priorUsage, started: time.Now(), pending: []Event{{Type: EventRunStarted, RunID: runID}, {Type: EventModelStarted, RunID: runID}}, ctx: runCtx, cancel: cancel, onDone: onDone}, nil
 }
 
 type eventStream struct {
