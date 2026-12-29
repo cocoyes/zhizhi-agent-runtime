@@ -71,11 +71,39 @@ When search or task tools are enabled, the runtime appends the current local dat
 
 | Mode | Default rounds | Default request cap | Strategy |
 | --- | ---: | ---: | --- |
-| Auto | 2 | 6 | Run independent queries concurrently and fill evidence gaps in the next round |
-| Fast | 1 | 1 | Skip the planning model |
-| Deep | 4 | 12 | Follow up over several rounds using Tavily advanced search |
+| Auto | 2 | 6 | Run independent operations concurrently and fill evidence gaps in the next round |
+| Fast | 1 | 1 | Run one keyword search without planning |
+| Deep | 4 | 12 | Follow sources over several rounds using advanced Tavily search and extraction |
 
 Defaults allow four requests per round, three concurrent requests, five results per request and 30 seconds overall. Adjust these limits and `Prompt` in `search.Config`. Planning shares the run model, call budget and middleware by default. When setting `search.Config.Model`, manage its costs and limits separately. Custom `search.Provider` implementations must support concurrency and context cancellation. For standalone use, call `search.New(cfg)` and `engine.Search(ctx, request, metadata, observer)`. Queries go to the provider, so exclude sensitive data.
+
+### Following evidence across pages
+
+The agent calls one tool, `smart_search`. Pass a question in `query` and optionally supply known public pages in `urls`. The planner can also use URLs in the question or focus.
+
+```json
+{"query":"Which migration steps changed in the latest release? Verify against the guide and release notes.","urls":["https://docs.example.org/"]}
+```
+
+Auto and Deep expose only the operations the provider implements. The Tavily adapter supports all four. A custom planning prompt can return any combination of independent operations in the existing `queries` array.
+
+| Planner entry | Go interface | Purpose |
+| --- | --- | --- |
+| `{"query":"release notes"}` | `search.Provider` | Find pages by keyword. The default action is `search`. |
+| `{"action":"map","url":"https://docs.example.org","query":"migration"}` | `search.Mapper` | Discover candidate links on a site. |
+| `{"action":"extract","urls":["https://docs.example.org/guide"]}` | `search.Extractor` | Read selected pages. A successful read replaces the snippet and retains the search score and title. |
+| `{"action":"crawl","url":"https://docs.example.org","query":"migration steps"}` | `search.Crawler` | Read several related pages on a site. |
+
+Only request URLs and URLs observed in previous rounds are eligible for page operations. Map and crawl results are restricted to the starting hostname. Providers that fetch pages directly must enforce their own network policy during DNS resolution and redirects. Avoid sending private URLs, credentials or signed links. A custom Tavily `Endpoint` remains the exact search URL. For the other operations the adapter replaces a trailing `/search` or appends the operation to the configured path.
+
+Each round receives prior calls, outcomes, discovered links, evidence excerpts and the remaining budget. The default Deep prompt asks the planner to read relevant primary pages for lists, schedules, prices and other changing facts before stopping on snippets. After a successful read it checks for missing or conflicting details. The model selects the operations. A custom `Prompt` replaces this guidance while retaining the available action descriptions. Example 16 reports snippets, pages read and discovered links separately.
+
+The planner can stop with `{"queries":[]}` after the first round. Repeated actions are skipped. Two consecutive rounds without new links or evidence also stop the loop. Use Deep for a sequence such as search → map → extract. Use `SearchOnly: true` to keep keyword planning while disabling page operations.
+
+- `MaxQueries` counts all provider requests including failures. A batch extract counts once. Provider billing depends on the operation and pages processed. `MaxResults` also bounds extraction batch size and site traversal results. Tavily accepts up to 20 URLs per extract request.
+- `MaxDepth` defaults to 1 in Auto and 2 in Deep. `MaxEvidenceChars` defaults to 24,000 characters across page contents, with up to 600 characters per source for planning and 3,000 for the final report.
+- `Report.Queries` records the operations. `Report.Results` holds evidence with a source action. `Report.Links` contains discovered URLs that alone cannot support factual claims. Partial failures retain successful pages and add warnings. `Report.StopReason` records why execution ended.
+- `search.query.*` events include the action. Completion events report the number of calls and the stop reason. Example 16 prints the plan as it runs.
 
 ## Tools and schedules
 

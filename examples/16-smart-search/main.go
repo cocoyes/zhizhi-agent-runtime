@@ -29,7 +29,7 @@ func run(ctx context.Context, m model.Model) error {
 	agent, err := zhizhi.New(
 		zhizhi.WithModel(m),
 		zhizhi.WithSearch(search.Config{
-			Provider: provider, Mode: search.Auto, MaxParallel: 2,
+			Provider: provider, Mode: search.Deep, MaxParallel: 2,
 			Observer: observe.Func(func(e observe.Event) {
 				switch e.Type {
 				case "search.started":
@@ -38,9 +38,13 @@ func run(ctx context.Context, m model.Model) error {
 				case "search.planned":
 					fmt.Printf("Round %v\n", e.Data["round"])
 				case "search.query.started":
-					fmt.Printf("  %s\n", e.Data["query"])
+					target := e.Data["url"]
+					if e.Data["action"] == "extract" {
+						target = e.Data["urls"]
+					}
+					fmt.Printf("  %s %s %v\n", e.Data["action"], e.Data["query"], target)
 				case "search.completed":
-					fmt.Printf("Unique sources: %v\n", e.Data["results"])
+					fmt.Printf("Unique sources: %v, calls: %v, stopped: %v\n", e.Data["results"], e.Data["calls"], e.Data["stop_reason"])
 				}
 			}),
 		}),
@@ -52,7 +56,7 @@ func run(ctx context.Context, m model.Model) error {
 
 	question := strings.TrimSpace(strings.Join(os.Args[1:], " "))
 	if question == "" {
-		question = "What performances does BTS have coming up for the rest of this year?"
+		question = "Could you look up the latest developments in the Chinese and Korean entertainment industries for me?"
 	}
 	resp, err := agent.Run(ctx, zhizhi.Request{
 		Input:    question,
@@ -63,6 +67,7 @@ func run(ctx context.Context, m model.Model) error {
 	}
 	// Show the actual tool evidence independently of the generated summary.
 	sources := map[string]bool{}
+	hasLinks := false
 	callNumber := 0
 	for _, ev := range resp.Evidence {
 		if ev.ToolID != "smart_search" {
@@ -76,17 +81,27 @@ func run(ctx context.Context, m model.Model) error {
 		for _, warning := range report.Warnings {
 			fmt.Printf("Search %d warning: %s\n", callNumber, warning)
 		}
+		for _, link := range report.Links {
+			hasLinks = true
+			fmt.Println("Discovered", link)
+		}
+		pages := 0
 		for _, item := range report.Results {
+			if item.Source == search.ActionExtract || item.Source == search.ActionCrawl {
+				pages++
+			}
 			if !sources[item.URL] {
-				fmt.Println(item.Title, item.URL)
+				fmt.Printf("[%s] %s %s\n", item.Source, item.Title, item.URL)
 				sources[item.URL] = true
 			}
 		}
+		fmt.Printf("Search %d evidence: %d snippets, %d pages read, %d links discovered\n",
+			callNumber, len(report.Results)-pages, pages, len(report.Links))
 	}
 	if callNumber == 0 {
 		return fmt.Errorf("the model did not call smart_search")
 	}
-	if len(sources) == 0 {
+	if len(sources) == 0 && !hasLinks {
 		return fmt.Errorf("Tavily returned no usable sources")
 	}
 	fmt.Println(resp.Text)

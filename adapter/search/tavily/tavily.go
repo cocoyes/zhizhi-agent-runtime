@@ -1,4 +1,4 @@
-// Package tavily implements search.Provider over the Tavily Search API.
+// Package tavily implements web search, extraction and site traversal.
 package tavily
 
 import (
@@ -9,14 +9,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/cocoyes/zhizhi-agent-runtime/search"
 )
 
 type Config struct {
-	APIKey, Endpoint string
-	Client           *http.Client
+	APIKey string
+	// Endpoint is the exact search endpoint. Other operations use sibling
+	// paths when it ends in /search, or append their name otherwise.
+	Endpoint string
+	Client   *http.Client
 }
 
 type Provider struct{ config Config }
@@ -32,9 +36,6 @@ func New(c Config) *Provider {
 }
 
 func (p *Provider) Search(ctx context.Context, q search.Query) ([]search.Result, error) {
-	if p.config.APIKey == "" {
-		return nil, errors.New("tavily: API key required")
-	}
 	body := map[string]any{"query": q.Query, "max_results": min(20, max(q.MaxResults, 1))}
 	if q.Advanced {
 		body["search_depth"] = "advanced"
@@ -51,27 +52,45 @@ func (p *Provider) Search(ctx context.Context, q search.Query) ([]search.Result,
 	case "day", "week", "month", "year":
 		body["time_range"] = q.TimeRange
 	}
-	data, err := json.Marshal(body)
-	if err != nil {
+	var out struct {
+		Results []search.Result `json:"results"`
+	}
+	if err := p.post(ctx, "search", body, &out); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.config.Endpoint, bytes.NewReader(data))
+	return out.Results, nil
+}
+
+func (p *Provider) post(ctx context.Context, operation string, body, out any) error {
+	if p.config.APIKey == "" {
+		return errors.New("tavily: API key required")
+	}
+	endpoint := p.config.Endpoint
+	if operation != "search" {
+		u, err := url.Parse(endpoint)
+		if err != nil {
+			return errors.New("tavily: invalid endpoint")
+		}
+		u.Path = strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), "/search")
+		endpoint = u.JoinPath(operation).String()
+	}
+	data, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+p.config.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.config.Client.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("tavily: HTTP %d", resp.StatusCode)
+		return fmt.Errorf("tavily: HTTP %d", resp.StatusCode)
 	}
-	var out struct {
-		Results []search.Result `json:"results"`
-	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&out)
-	return out.Results, err
+	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out)
 }
