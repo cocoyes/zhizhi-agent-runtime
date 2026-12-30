@@ -1,4 +1,4 @@
 package zhizhi
 
 // Version is the public SDK version. It follows semantic versioning.
-const Version = "1.1.6"
+const Version = "1.1.7"

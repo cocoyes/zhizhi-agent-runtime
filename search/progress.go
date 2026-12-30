@@ -53,22 +53,13 @@ func (o *progress) evidence(item Result) {
 	if item.Source != ActionSearch {
 		kind = "page"
 	}
-	u, _ := url.Parse(item.URL)
-	u.RawQuery = ""
-	u.ForceQuery = false
 	title := item.Title
 	if title == "" {
+		u, _ := url.Parse(item.URL)
 		title = u.Hostname()
 	}
-	icon := item.Favicon
-	if icon != "" {
-		v, _ := url.Parse(icon)
-		v.RawQuery = ""
-		v.ForceQuery = false
-		icon = v.String()
-	}
 	o.emit("evidence.upserted", map[string]any{
-		"source_id": item.SourceID, "url": u.String(), "title": title, "favicon": icon,
+		"source_id": item.SourceID, "url": item.URL, "title": title, "favicon": item.Favicon,
 		"published_date": item.PublishedDate, "checked_at": item.CheckedAt,
 		"action": string(item.Source), "evidence_kind": kind,
 	})
