@@ -2,9 +2,9 @@ package search
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Action string
@@ -83,47 +83,44 @@ Inside queries, use only the actions below. Each object costs one call. Default 
 }
 
 type response struct {
-	items []Result
-	links []string
-	err   error
+	sent, cached bool
+	checked      time.Time
+	items        []Result
+	links        []string
+	err          error
 }
 
-// Keep execution parallel and merge responses in plan order after all workers exit.
-func (e *Engine) execute(ctx context.Context, batch []Query) []response {
-	out := make([]response, len(batch))
-	sem := make(chan struct{}, min(len(batch), e.c.MaxParallel))
+// Notify on arrival. The caller still commits in plan order.
+func (e *Engine) execute(ctx context.Context, s *session, batch []Query, notify func(Query, response)) []response {
+	type completed struct {
+		i int
+		r response
+	}
+	done := make(chan completed, len(batch))
+	jobs := make(chan int, len(batch))
+	for i := range batch {
+		jobs <- i
+	}
+	close(jobs)
 	var wg sync.WaitGroup
-	for i, q := range batch {
+	for range min(len(batch), e.c.MaxParallel) {
 		wg.Go(func() {
-			defer func() {
-				if recover() != nil {
-					out[i].err = errors.New("search: provider panic")
+			for i := range jobs {
+				r := response{err: ctx.Err()}
+				if r.err == nil {
+					r = s.dispatch(ctx, e, batch[i])
 				}
-			}()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				out[i].err = ctx.Err()
-				return
-			}
-			if ctx.Err() != nil {
-				out[i].err = ctx.Err()
-				return
-			}
-			r := &out[i]
-			site := SiteRequest{URL: q.URL, Instructions: q.Query, Limit: q.MaxResults, MaxDepth: e.c.MaxDepth, Advanced: q.Advanced}
-			switch q.Action {
-			case ActionSearch:
-				r.items, r.err = e.c.Provider.Search(ctx, q)
-			case ActionExtract:
-				r.items, r.err = e.extractor.Extract(ctx, ExtractRequest{URLs: q.URLs, Query: q.Query, Advanced: q.Advanced})
-			case ActionMap:
-				r.links, r.err = e.mapper.Map(ctx, site)
-			case ActionCrawl:
-				r.items, r.err = e.crawler.Crawl(ctx, site)
+				done <- completed{i, r}
 			}
 		})
+	}
+	out := make([]response, len(batch))
+	for range batch {
+		v := <-done
+		out[v.i] = v.r
+		if ctx.Err() == nil {
+			notify(batch[v.i], v.r)
+		}
 	}
 	wg.Wait()
 	return out

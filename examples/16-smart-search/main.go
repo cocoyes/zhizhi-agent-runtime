@@ -25,26 +25,21 @@ func run(ctx context.Context, m model.Model) error {
 		return fmt.Errorf("set TAVILY_API_KEY to enable Tavily search")
 	}
 	provider := tavily.New(tavily.Config{APIKey: key})
-	invocation := 0
 	agent, err := zhizhi.New(
 		zhizhi.WithModel(m),
 		zhizhi.WithSearch(search.Config{
 			Provider: provider, Mode: search.Deep, MaxParallel: 2,
+			Limits: search.Limits{Requests: 12, Parallel: 3, ExtractPages: 12, CrawlPages: 10, AnswerCalls: 1},
 			Observer: observe.Func(func(e observe.Event) {
 				switch e.Type {
 				case "search.started":
-					invocation++
-					fmt.Printf("Search %d\n", invocation)
+					fmt.Printf("Search %v\n", e.Data["search_id"])
 				case "search.planned":
 					fmt.Printf("Round %v\n", e.Data["round"])
-				case "search.query.started":
-					target := e.Data["url"]
-					if e.Data["action"] == "extract" {
-						target = e.Data["urls"]
-					}
-					fmt.Printf("  %s %s %v\n", e.Data["action"], e.Data["query"], target)
+				case "search.evidence.upserted":
+					fmt.Printf("  [%v] %v %v %v favicon=%v\n", e.Data["source_id"], e.Data["evidence_kind"], e.Data["title"], e.Data["url"], e.Data["favicon"])
 				case "search.completed":
-					fmt.Printf("Unique sources: %v, calls: %v, stopped: %v\n", e.Data["results"], e.Data["calls"], e.Data["stop_reason"])
+					fmt.Printf("%v: %v sources, stopped: %v, stats: %+v\n", e.Data["status"], e.Data["results"], e.Data["stop_reason"], e.Data["stats"])
 				}
 			}),
 		}),
@@ -56,7 +51,8 @@ func run(ctx context.Context, m model.Model) error {
 
 	question := strings.TrimSpace(strings.Join(os.Args[1:], " "))
 	if question == "" {
-		question = "Could you look up the latest developments in the Chinese and Korean entertainment industries for me?"
+		question = "帮我看看fantopia最近在卖什么票，哪些还能买的"
+		//question = "Could you look up the latest developments in the Chinese and Korean entertainment industries for me?"
 	}
 	resp, err := agent.Run(ctx, zhizhi.Request{
 		Input:    question,
@@ -77,6 +73,9 @@ func run(ctx context.Context, m model.Model) error {
 		report, ok := ev.Data.(search.Report)
 		if !ok {
 			return fmt.Errorf("unexpected search evidence type %T", ev.Data)
+		}
+		if report.Status == search.Partial {
+			fmt.Printf("Partial search (%s). Check remaining gaps before relying on these sources.\n", report.StopReason)
 		}
 		for _, warning := range report.Warnings {
 			fmt.Printf("Search %d warning: %s\n", callNumber, warning)

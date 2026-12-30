@@ -47,9 +47,14 @@ func WithLedger(ctx context.Context, l *Ledger) context.Context {
 }
 func FromContext(ctx context.Context) *Ledger         { l, _ := ctx.Value(contextKey{}).(*Ledger); return l }
 func (l *Ledger) SetOnExhausted(fn func(*Error))      { l.mu.Lock(); l.onExhausted = fn; l.mu.Unlock() }
-func (l *Ledger) ReserveModel(operation string) error { return l.reserve(true, operation) }
-func (l *Ledger) ReserveTool(operation string) error  { return l.reserve(false, operation) }
-func (l *Ledger) reserve(isModel bool, operation string) error {
+func (l *Ledger) ReserveModel(operation string) error { return l.reserve(true, operation, 0) }
+func (l *Ledger) ReserveTool(operation string) error  { return l.reserve(false, operation, 0) }
+
+// ReserveModelLeaving atomically leaves capacity for later stages.
+func (l *Ledger) ReserveModelLeaving(operation string, leave int) error {
+	return l.reserve(true, operation, max(leave, 0))
+}
+func (l *Ledger) reserve(isModel bool, operation string, leave int) error {
 	if l == nil {
 		return nil
 	}
@@ -58,7 +63,7 @@ func (l *Ledger) reserve(isModel bool, operation string) error {
 	if isModel {
 		used, limit, dimension = &l.used.ModelCalls, l.limits.ModelCalls, "model_calls"
 	}
-	if limit > 0 && *used >= limit {
+	if limit > 0 && *used >= limit-leave {
 		err := &Error{Dimension: dimension, Limit: limit, Used: *used, Operation: operation}
 		callback := l.onExhausted
 		l.mu.Unlock()

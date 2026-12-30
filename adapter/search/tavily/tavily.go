@@ -6,11 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cocoyes/zhizhi-agent-runtime/search"
 )
@@ -36,7 +37,7 @@ func New(c Config) *Provider {
 }
 
 func (p *Provider) Search(ctx context.Context, q search.Query) ([]search.Result, error) {
-	body := map[string]any{"query": q.Query, "max_results": min(20, max(q.MaxResults, 1))}
+	body := map[string]any{"query": q.Query, "include_favicon": true, "max_results": min(20, max(q.MaxResults, 1))}
 	if q.Advanced {
 		body["search_depth"] = "advanced"
 	}
@@ -90,7 +91,14 @@ func (p *Provider) post(ctx context.Context, operation string, body, out any) er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("tavily: HTTP %d", resp.StatusCode)
+		problem := &search.ProviderError{StatusCode: resp.StatusCode}
+		retry := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		if n, err := strconv.ParseUint(retry, 10, 32); err == nil {
+			problem.RetryAt = time.Now().Add(time.Duration(n) * time.Second)
+		} else if t, err := http.ParseTime(retry); err == nil {
+			problem.RetryAt = t
+		}
+		return problem
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out)
 }

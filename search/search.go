@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+
+	"slices"
+
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cocoyes/zhizhi-agent-runtime/internal/prompttime"
@@ -37,8 +40,11 @@ type Query struct {
 }
 
 type Result struct {
+	SourceID      string  `json:"source_id,omitempty"`
+	CheckedAt     string  `json:"checked_at,omitempty"`
 	Source        Action  `json:"source,omitempty"`
 	URL           string  `json:"url"`
+	Favicon       string  `json:"favicon,omitempty"`
 	Title         string  `json:"title"`
 	Content       string  `json:"content"`
 	Score         float64 `json:"score"`
@@ -50,7 +56,44 @@ type Provider interface {
 	Search(context.Context, Query) ([]Result, error)
 }
 
+// Outbound contains either the planner messages or a provider query.
+// Policy may redact fields or return an error to deny the operation.
+type Outbound struct {
+	Planner       bool
+	System, Input string
+	Query         Query
+}
+type Policy func(context.Context, Outbound) (Outbound, error)
+type CitationMode string
+
+const (
+	CiteURLs     CitationMode = ""
+	CiteInHost   CitationMode = "host"
+	CiteFlexible CitationMode = "flexible"
+)
+
+type Status string
+
+const (
+	Success     Status = "success"
+	Partial     Status = "partial"
+	Empty       Status = "empty"
+	Unavailable Status = "unavailable"
+)
+
 type Config struct {
+	Limits       Limits
+	Policy       Policy
+	Citation     CitationMode
+	DomainPrompt string
+	// QuickStart selects a first Auto action. Return "" for normal planning.
+	QuickStart func(Request) Action
+	// Sufficient lets Auto stop before another planning call when evidence is adequate.
+	Sufficient func(Request, []Result) bool
+	// Rank runs after collection, before content clipping. Higher scores sort first.
+	Rank func(Result) float64
+	// StrictErrors returns an error alongside reports on timeout or unavailability.
+	StrictErrors     bool
 	Provider         Provider
 	Model            model.Model
 	Mode             Mode
@@ -75,6 +118,10 @@ type Request struct {
 }
 
 type Report struct {
+	Status     Status   `json:"status"`
+	SearchID   string   `json:"search_id"`
+	Stats      Stats    `json:"stats"`
+	RetryAt    string   `json:"retry_at,omitempty"`
 	Results    []Result `json:"results"`
 	Links      []string `json:"links,omitempty"` // discovered URLs, not page evidence
 	StopReason string   `json:"stop_reason,omitempty"`
@@ -147,6 +194,8 @@ func New(c Config) (*Engine, error) {
 	return e, nil
 }
 
+var searchSequence atomic.Uint64
+
 // Search accepts only location hints from metadata. The observer is scoped to this call.
 func (e *Engine) Search(ctx context.Context, in Request, metadata map[string]any, observer observe.Observer) (out Report, err error) {
 	if strings.TrimSpace(in.Query) == "" {
@@ -154,28 +203,31 @@ func (e *Engine) Search(ctx context.Context, in Request, metadata map[string]any
 	}
 	out.Results = []Result{}
 	c := e.c
-	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
-	defer cancel()
-	emit := func(kind string, data map[string]any) {
-		ev := observe.Event{Time: time.Now().UTC(), Type: "search." + kind, Data: data}
-		if c.Observer != nil {
-			c.Observer.Observe(ev)
+	parent := ctx
+	start := time.Now()
+	out.SearchID = fmt.Sprintf("search-%d", searchSequence.Add(1))
+	s, _ := ctx.Value(sessionKey{e}).(*session)
+	if s == nil {
+		s = newSession(c.Limits)
+	}
+	ctx, cancel := s.start(parent, c.Timeout)
+	events := progress{configured: c.Observer, observer: observer, start: start, stats: &out.Stats, searchID: out.SearchID, round: 1, redact: c.Policy != nil}
+	var failure error
+	// Keep retryable failures only until the same operation succeeds.
+	unresolved := map[string]error{}
+	fail := func(problem error) {
+		if failure == nil || reason(failure) == "provider_error" {
+			failure = problem
 		}
-		if observer != nil {
-			observer.Observe(ev)
+		var pe *ProviderError
+		if errors.As(problem, &pe) && !pe.RetryAt.IsZero() {
+			out.RetryAt = pe.RetryAt.UTC().Format(time.RFC3339)
 		}
 	}
+	defer cancel()
+	emit := events.emit
 	emit("started", nil)
-	defer func() {
-		kind := "completed"
-		if err != nil {
-			kind = "failed"
-			if ctx.Err() != nil {
-				out.StopReason = ctx.Err().Error()
-			}
-		}
-		emit(kind, map[string]any{"results": len(out.Results), "links": len(out.Links), "calls": len(out.Queries), "stop_reason": out.StopReason})
-	}()
+	defer func() { err = events.finish(parent, ctx, c, &out, failure) }()
 	hints := map[string]string{}
 	for _, key := range []string{"country", "region", "city", "language"} {
 		if s, ok := metadata[key].(string); ok {
@@ -183,57 +235,109 @@ func (e *Engine) Search(ctx context.Context, in Request, metadata map[string]any
 		}
 	}
 	now := prompttime.Now(ctx, metadata)
-	prompt := c.Prompt + e.actionPrompt() + "\n\n" + prompttime.Format(now)
+	prompt := c.Prompt + "\n" + c.DomainPrompt + e.actionPrompt() + "\n\n" + prompttime.Format(now)
 	state := newResearch(in)
-	planning := planningContext{request: in, prompt: prompt, now: now, hints: hints, seeds: state.seeds}
+	planning := planningContext{session: s, request: in, prompt: prompt, now: now, hints: hints, seeds: state.seeds}
 	out.StopReason = "round_limit"
 	stalled := false
 	for round := 0; round < c.MaxRounds; round++ {
+		events.round = round + 1
 		if ctx.Err() != nil {
-			return out, ctx.Err()
+			break
 		}
+		before := out.Stats.PlannerCalls
 		batch, err := e.planRound(ctx, planning, &out, round)
+		if out.Stats.PlannerCalls > before {
+			emit("planner.completed", map[string]any{"calls": out.Stats.PlannerCalls, "failed": err != nil || out.StopReason == "planner_error"})
+		}
 		if err != nil {
-			return out, err
+			fail(err)
+			break
+		}
+		if out.StopReason == "planner_error" {
+			// The planner returned no new work after a refinement failure.
+			fail(errPlanner)
 		}
 		if len(batch) == 0 {
 			break
 		}
 		limit := min(c.MaxPerRound, c.MaxQueries-len(out.Queries))
-		queries, rejected := e.prepare(state, batch, in, limit)
+		queries, rejected, denied := e.prepare(ctx, state, batch, in, limit)
+		if denied {
+			fail(errPolicy)
+			out.Warnings = append(out.Warnings, "policy_denied")
+		}
 		if rejected {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("Planning round %d: ignored unsupported action or invalid target", round+1))
 		}
 		if len(queries) == 0 {
-			if round > 0 {
+			if round > 0 || denied {
 				out.StopReason = "no_new_actions"
 				break
 			}
-			queries, _ = e.prepare(state, planning.fallback(), in, limit)
+			queries, _, denied = e.prepare(ctx, state, planning.fallback(), in, limit)
+			if denied {
+				fail(errPolicy)
+				break
+			}
 		}
-		emit("planned", map[string]any{"round": round + 1, "queries": queries})
+		// Keep the observation payload separate from policy-approved targets.
+		planned := slices.Clone(queries)
+		for i := range planned {
+			planned[i].URLs = slices.Clone(planned[i].URLs)
+		}
+		emit("planned", map[string]any{"queries": planned})
 		out.Queries = append(out.Queries, queries...)
 		for _, q := range queries {
-			emit("query.started", map[string]any{"action": string(q.Action), "query": q.Query, "url": q.URL, "urls": q.URLs})
+			emit("query.started", map[string]any{"action": string(q.Action), "query": q.Query, "url": q.URL, "urls": slices.Clone(q.URLs)})
 		}
 		progress := 0
-		for i, response := range e.execute(ctx, queries) {
+		preview := state.preview(&out)
+		responses := e.execute(ctx, s, queries, func(q Query, r response) {
+			preview(q, r, events.evidence)
+		})
+		for i, response := range responses {
 			q := queries[i]
+			if response.sent {
+				out.Stats.Requests++
+				x, crawl := cost(q)
+				out.Stats.ExtractPages += x
+				out.Stats.CrawlPages += crawl
+			}
+			if response.cached {
+				out.Stats.CacheHits++
+			}
 			added := state.merge(&out, q, response)
 			progress += added
 			planning.outcomes = append(planning.outcomes, outcome{Added: added, Failed: response.err != nil})
 			kind := "query.completed"
 			if response.err != nil {
-				out.Warnings = append(out.Warnings, fmt.Sprintf("%s: %v", q.Action, response.err))
+				if retryable(response.err) {
+					key := requestKey(q)
+					unresolved[key] = response.err
+					delete(state.seen, key)
+				} else {
+					fail(response.err)
+				}
+				out.Warnings = append(out.Warnings, fmt.Sprintf("%s: %s", q.Action, reason(response.err)))
 				kind = "query.failed"
+			} else {
+				delete(unresolved, requestKey(q))
 			}
 			emit(kind, map[string]any{"action": string(q.Action), "query": q.Query, "count": len(response.items) + len(response.links), "added": added})
 		}
 		if ctx.Err() != nil {
-			return out, ctx.Err()
+			break
+		}
+		if failure != nil && (reason(failure) == "rate_limited" || reason(failure) == "budget_exhausted" || reason(failure) == "policy_denied") {
+			break
 		}
 		if c.Mode == Fast {
 			out.StopReason = "fast"
+			break
+		}
+		if c.Mode == Auto && failure == nil && len(unresolved) == 0 && len(out.Results) > 0 && c.Sufficient != nil && c.Sufficient(in, slices.Clone(out.Results)) {
+			out.StopReason = "sufficient"
 			break
 		}
 		if len(out.Queries) == c.MaxQueries {
@@ -246,10 +350,10 @@ func (e *Engine) Search(ctx context.Context, in Request, metadata map[string]any
 		}
 		stalled = progress == 0
 	}
-	sort.SliceStable(out.Results, func(i, j int) bool { return out.Results[i].Score > out.Results[j].Score })
-	boundContent(out.Results, c.MaxEvidenceChars, 3000)
-	if len(out.Results) == 0 && len(out.Links) == 0 && len(out.Warnings) > 0 {
-		return out, fmt.Errorf("search: %s", strings.Join(out.Warnings, ", "))
+	for _, q := range out.Queries {
+		if problem := unresolved[requestKey(q)]; problem != nil {
+			fail(problem)
+		}
 	}
 	return out, nil
 }

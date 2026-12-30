@@ -25,16 +25,31 @@ func (e *modelCallError) Unwrap() error { return e.cause }
 func (c *modelCounter) ID() string                            { return c.base.ID() }
 func (c *modelCounter) Capabilities() model.ModelCapabilities { return c.base.Capabilities() }
 func (c *modelCounter) Generate(ctx context.Context, input model.ModelInput) (*model.ModelOutput, error) {
+	return c.generate(ctx, c.base, input, "model.generate", 0)
+}
+
+// stageModel shares the run counter without inheriting conversational middleware.
+type stageModel struct {
+	model.Model
+	counter   *modelCounter
+	operation string
+	leave     int
+}
+
+func (m stageModel) Generate(ctx context.Context, in model.ModelInput) (*model.ModelOutput, error) {
+	return m.counter.generate(ctx, m.Model, in, m.operation, m.leave)
+}
+func (c *modelCounter) generate(ctx context.Context, base model.Model, input model.ModelInput, operation string, leave int) (*model.ModelOutput, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := budget.FromContext(ctx).ReserveModel("model.generate"); err != nil {
+	if err := budget.FromContext(ctx).ReserveModelLeaving(operation, leave); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
 	c.calls++
 	c.mu.Unlock()
-	out, err := c.base.Generate(ctx, input)
+	out, err := base.Generate(ctx, input)
 	c.mu.Lock()
 	if out != nil {
 		c.usage.PromptTokens += out.Usage.PromptTokens

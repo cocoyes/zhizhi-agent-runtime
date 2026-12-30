@@ -3,6 +3,7 @@ package zhizhi
 import (
 	"context"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/cocoyes/zhizhi-agent-runtime/observe"
@@ -29,7 +30,7 @@ func newAsyncRunStream(ctx context.Context, r *runtime, req Request, cfg runConf
 		case "model.request", "planner.model.request", "replan.model.request", "final_composer.started":
 			eventType = EventModelStarted
 		}
-		event := Event{Type: eventType, RunID: value.RunID, Data: value.Data}
+		event := Event{Type: eventType, RunID: value.RunID, Data: publicEventData(value)}
 		select {
 		case result.events <- event:
 		case <-runCtx.Done():
@@ -86,3 +87,72 @@ func (s *asyncRunStream) Recv(ctx context.Context) (event Event, returnErr error
 	}
 }
 func (s *asyncRunStream) Close() error { s.cancel(); s.once.Do(s.onDone); return nil }
+
+func publicEventData(value observe.Event) map[string]any {
+	data := value.Data
+	if strings.HasPrefix(value.Type, "search.") {
+		data = map[string]any{}
+		for _, key := range []string{"search_id", "failed", "round", "sequence", "action", "count", "added", "status", "stats", "results", "links", "calls", "stop_reason", "source_id", "evidence_kind", "published_date", "checked_at", "title"} {
+			if v, ok := value.Data[key]; ok {
+				data[key] = v
+			}
+		}
+		if value.Type == "search.evidence.upserted" {
+			if u, ok := value.Data["url"]; ok {
+				data["url"] = u
+				data["favicon"] = value.Data["favicon"]
+			}
+		}
+	}
+
+	return data
+}
+
+// While a search batch runs, the worker owns the tool and model state.
+// Recv only reads the event channel until close hands ownership back.
+type searchBatch struct {
+	updates chan Event
+	last    Event
+	err     error
+}
+
+func (s *eventStream) startSearchBatch() {
+	b := &searchBatch{updates: make(chan Event, 16)}
+	s.batch = b
+	go func() {
+		defer close(b.updates)
+		forward := func(e Event) {
+			select {
+			case b.updates <- e:
+			case <-s.ctx.Done():
+			}
+		}
+		scopeValue := scope(s.ctx)
+		observer := scopeValue.observer
+		scopeValue.observer = observe.Func(func(ev observe.Event) {
+			observer.Observe(ev)
+			if ev.Type == string(EventSearchEvidence) {
+				forward(Event{Type: EventSearchEvidence, RunID: s.runID, ToolID: "smart_search", Data: publicEventData(ev)})
+			}
+		})
+		ctx := context.WithValue(s.ctx, scopeKey{}, scopeValue)
+		b.last, b.err = s.finishToolCalls(ctx, forward)
+	}()
+}
+
+func (s *eventStream) recvSearch(ctx context.Context) (Event, error) {
+	b := s.batch
+	select {
+	case <-ctx.Done():
+		return Event{}, ctx.Err()
+	case event, ok := <-b.updates:
+		if ok {
+			return event, nil
+		}
+		s.batch = nil
+		if b.err != nil {
+			return s.deliver(s.failureEvent(b.err))
+		}
+		return b.last, nil
+	}
+}

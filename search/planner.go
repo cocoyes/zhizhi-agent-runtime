@@ -54,6 +54,7 @@ type outcome struct {
 }
 
 type planningContext struct {
+	session  *session
 	request  Request
 	prompt   string
 	now      time.Time
@@ -93,8 +94,26 @@ func (e *Engine) planRound(ctx context.Context, p planningContext, out *Report, 
 	if c.Mode == Fast {
 		return p.fallback(), nil
 	}
-	remaining := c.MaxQueries - len(out.Queries)
+	if round == 0 && c.Mode == Auto && c.QuickStart != nil {
+		switch c.QuickStart(p.request) {
+		case ActionSearch:
+			return p.fallback(), nil
+		case ActionExtract:
+			if e.extractor != nil && len(p.seeds) > 0 {
+				return []Query{{Action: ActionExtract, URLs: p.seeds}}, nil
+			}
+		}
+	}
+	remaining := p.session.remaining(c.MaxQueries - len(out.Queries))
+	// The first round may still be satisfiable entirely from cache.
+	if remaining == 0 && round > 0 {
+		return nil, errLimit
+	}
 	evidence := append([]Result(nil), out.Results...)
+	// Icons are presentation metadata, not evidence for the planner.
+	for i := range evidence {
+		evidence[i].Favicon = ""
+	}
 	boundContent(evidence, c.MaxEvidenceChars, 600)
 	data, err := json.Marshal(map[string]any{
 		"request": p.request, "location": p.hints, "now": p.now.Format(time.DateTime),
@@ -105,14 +124,33 @@ func (e *Engine) planRound(ctx context.Context, p planningContext, out *Report, 
 	if err != nil {
 		return nil, fmt.Errorf("search: encode evidence: %w", err)
 	}
+	payload := Outbound{Planner: true, System: p.prompt + e.verificationPrompt(p, out), Input: string(data)}
+	if c.Policy != nil {
+		payload, err = c.Policy(ctx, payload)
+		if err != nil {
+			return nil, errPolicy
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := p.session.plan(); err != nil {
+		return nil, err
+	}
+	out.Stats.PlannerCalls++
 	answer, problem := c.Model.Generate(ctx, model.ModelInput{Messages: []model.Message{
-		model.SystemMessage(p.prompt + e.verificationPrompt(p, out)), model.TextMessage(model.RoleUser, string(data)),
+		model.SystemMessage(payload.System), model.TextMessage(model.RoleUser, payload.Input),
 	}})
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if problem != nil && reason(problem) == "budget_exhausted" {
+		out.Stats.PlannerCalls--
+		p.session.releasePlan()
+		return nil, errLimit
+	}
 	if problem != nil && round == 0 {
-		return nil, fmt.Errorf("search: plan: %w", problem)
+		return nil, errPlanner
 	}
 	planned, reason := decodePlan(answer)
 	if problem != nil {

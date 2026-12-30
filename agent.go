@@ -70,6 +70,7 @@ const (
 	EventReasoningDelta EventType = "model.reasoning.delta"
 	EventToolCallDelta  EventType = "model.tool_call.delta"
 	EventToolStarted    EventType = "tool.started"
+	EventSearchEvidence EventType = "search.evidence.upserted"
 	EventToolDelta      EventType = "tool.delta"
 	EventToolCompleted  EventType = "tool.completed"
 	EventToolFailed     EventType = "tool.failed"
@@ -1924,6 +1925,7 @@ func (r *runtime) Stream(ctx context.Context, req Request, options ...RunOption)
 }
 
 type eventStream struct {
+	batch            *searchBatch
 	stream           model.Stream
 	runtime          *runtime
 	model            model.Model
@@ -1985,6 +1987,9 @@ func (s *eventStream) deliver(event Event) (Event, error) {
 
 func (s *eventStream) Recv(ctx context.Context) (event Event, returnErr error) {
 	defer func() { returnErr = standardizeError("agent.stream.recv", returnErr) }()
+	if s.batch != nil {
+		return s.recvSearch(ctx)
+	}
 	if s.closed || s.finished {
 		return Event{}, io.EOF
 	}
@@ -2011,7 +2016,15 @@ func (s *eventStream) Recv(ctx context.Context) (event Event, returnErr error) {
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			if len(s.calls) > 0 {
-				event, callErr := s.finishToolCalls(ctx)
+				if s.runtime.cfg.web != nil {
+					for _, call := range s.calls {
+						if call.Function.Name == "smart_search" {
+							s.startSearchBatch()
+							return s.recvSearch(ctx)
+						}
+					}
+				}
+				event, callErr := s.finishToolCalls(s.ctx, nil)
 				if callErr != nil {
 					return s.deliver(s.failureEvent(callErr))
 				}
@@ -2072,8 +2085,7 @@ func (s *eventStream) Recv(ctx context.Context) (event Event, returnErr error) {
 	}
 	return s.deliver(result)
 }
-func (s *eventStream) finishToolCalls(ctx context.Context) (Event, error) {
-	ctx = s.ctx
+func (s *eventStream) finishToolCalls(ctx context.Context, forward func(Event)) (Event, error) {
 	ordered := make([]model.ToolCallRequest, 0, len(s.calls))
 	indexes := make([]int, 0, len(s.calls))
 	for index := range s.calls {
@@ -2121,6 +2133,13 @@ func (s *eventStream) finishToolCalls(ctx context.Context) (Event, error) {
 			}
 		}
 		s.pending = append(s.pending, Event{Type: EventToolStarted, RunID: s.runID, ToolID: call.Function.Name})
+		if forward != nil && call.Function.Name == "smart_search" {
+			for _, event := range s.pending {
+				delivered, _ := s.deliver(event)
+				forward(delivered)
+			}
+			s.pending = nil
+		}
 		result, err := tool.CallAndCollect(ctx, t, json.RawMessage(call.Function.Arguments), func(delta any) {
 			s.pending = append(s.pending, Event{Type: EventToolDelta, RunID: s.runID, ToolID: call.Function.Name, ToolDelta: delta})
 		})
@@ -2194,6 +2213,12 @@ func (s *eventStream) failureEvent(err error) Event {
 	return Event{Type: EventRunFailed, RunID: s.runID, Response: response, Data: map[string]any{"error": err.Error()}}
 }
 func (s *eventStream) Close() error {
+	if s.batch != nil {
+		s.cancel()
+		for range s.batch.updates {
+		}
+		s.batch = nil
+	}
 	if s.closed {
 		return nil
 	}

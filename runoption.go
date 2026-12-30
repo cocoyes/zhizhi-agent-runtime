@@ -8,6 +8,7 @@ import (
 	"github.com/cocoyes/zhizhi-agent-runtime/middleware"
 	"github.com/cocoyes/zhizhi-agent-runtime/model"
 	"github.com/cocoyes/zhizhi-agent-runtime/observe"
+	"github.com/cocoyes/zhizhi-agent-runtime/search"
 	"github.com/cocoyes/zhizhi-agent-runtime/tool"
 )
 
@@ -48,6 +49,7 @@ type runConfig struct {
 	replannerMiddleware   []middleware.ReplannerMiddleware
 	agentMiddleware       []AgentMiddleware
 	model                 model.Model
+	searchEngine          *search.Engine
 	counter               *modelCounter
 	ledger                *budget.Ledger
 }
@@ -146,6 +148,21 @@ func (r *runtime) newRunConfig(options []RunOption) (runConfig, *tool.Registry, 
 		return runConfig{}, nil, fmt.Errorf("run tools: %w", err)
 	}
 	cfg.counter = &modelCounter{base: r.cfg.model}
+	if r.cfg.web != nil {
+		web := *r.cfg.web
+		// extensionContext binds the configured observer to the actual Run ID.
+		web.Observer = nil
+		base := web.Model
+		if base == nil {
+			base = r.cfg.model
+		}
+		web.Model = stageModel{Model: base, counter: cfg.counter, operation: "search.planning", leave: web.Limits.AnswerCalls}
+		engine, err := search.New(web)
+		if err != nil {
+			return runConfig{}, nil, err
+		}
+		cfg.searchEngine = engine
+	}
 	cfg.ledger = budget.New(r.cfg.budget.MaxModelCalls, r.cfg.budget.MaxToolCalls)
 	cfg.model = middleware.WrapModel(cfg.counter,
 		append(append([]middleware.ModelMiddleware(nil), r.cfg.modelMiddleware...), cfg.modelMiddleware...),

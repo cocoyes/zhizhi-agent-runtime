@@ -1,6 +1,10 @@
 package search
 
 import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -80,9 +84,9 @@ func sameHost(a, b string) bool {
 
 // prepare owns all limits and validates the whole batch against the prior
 // round. A planner cannot raise limits, enable a capability or invent a target.
-func (e *Engine) prepare(s *research, batch []Query, in Request, limit int) ([]Query, bool) {
+func (e *Engine) prepare(ctx context.Context, s *research, batch []Query, in Request, limit int) ([]Query, bool, bool) {
 	var calls []Query
-	rejected := false
+	rejected, denied := false, false
 	for _, q := range batch {
 		if q.Action == "" {
 			q.Action = ActionSearch
@@ -94,16 +98,31 @@ func (e *Engine) prepare(s *research, batch []Query, in Request, limit int) ([]Q
 		q.Query = strings.TrimSpace(q.Query)
 		q.MaxResults = e.c.MaxResults
 		q.Advanced = e.c.Mode == Deep
+		if q.Action == ActionSearch && q.TimeRange == "" {
+			q.TimeRange = in.TimeRange
+		}
+		if q.Action == ActionSearch {
+			q.URL, q.URLs = "", nil
+		}
+		if q.Action == ActionExtract && q.URL != "" {
+			q.URLs = append(slices.Clone(q.URLs), q.URL)
+			q.URL = ""
+		}
+		if e.c.Policy != nil {
+			payload, err := e.c.Policy(ctx, Outbound{Query: q})
+			if err != nil || payload.Query.Action != q.Action {
+				denied = true
+				continue
+			}
+			q = payload.Query
+			q.MaxResults = e.c.MaxResults
+			q.Advanced = e.c.Mode == Deep
+		}
 		switch q.Action {
 		case ActionSearch:
 			q.URL, q.URLs = "", nil
-			key := "search " + strings.ToLower(strings.Join(strings.Fields(q.Query), " "))
-			if q.Query == "" || s.seen[key] {
+			if strings.TrimSpace(q.Query) == "" {
 				continue
-			}
-			s.seen[key] = true
-			if q.TimeRange == "" {
-				q.TimeRange = in.TimeRange
 			}
 		case ActionExtract:
 			if q.URL != "" {
@@ -116,8 +135,7 @@ func (e *Engine) prepare(s *research, batch []Query, in Request, limit int) ([]Q
 					rejected = true
 					continue
 				}
-				if !s.seen["extract "+u] {
-					s.seen["extract "+u] = true
+				if !slices.Contains(targets, u) {
 					targets = append(targets, u)
 				}
 				if len(targets) == q.MaxResults {
@@ -134,18 +152,34 @@ func (e *Engine) prepare(s *research, batch []Query, in Request, limit int) ([]Q
 				rejected = true
 				continue
 			}
-			key := string(q.Action) + " " + q.URL
-			if s.seen[key] {
-				continue
-			}
-			s.seen[key] = true
 		}
+		key := requestKey(q)
+		if s.seen[key] {
+			continue
+		}
+		s.seen[key] = true
 		calls = append(calls, q)
 		if len(calls) == limit {
 			break
 		}
 	}
-	return calls, rejected
+	return calls, rejected, denied
+}
+
+// Only the preview follows completion order. Planner state and report stay deterministic.
+func (s *research) preview(out *Report) func(Query, response, func(Result)) {
+	p := research{known: maps.Clone(s.known), index: maps.Clone(s.index)}
+	view := Report{Results: slices.Clone(out.Results)}
+	return func(q Query, r response, notify func(Result)) {
+		if q.Action == ActionMap {
+			return
+		}
+		for _, item := range r.items[:min(len(r.items), q.MaxResults)] {
+			if p.merge(&view, q, response{items: []Result{item}, checked: r.checked}) > 0 {
+				notify(view.Results[p.index[cleanURL(item.URL)]])
+			}
+		}
+	}
 }
 
 func (s *research) merge(out *Report, q Query, r response) int {
@@ -168,12 +202,19 @@ func (s *research) merge(out *Report, q Query, r response) int {
 			continue
 		}
 		item.URL, item.Source = u, q.Action
+		item.SourceID = fmt.Sprintf("%x", sha256.Sum256([]byte(u)))[:24]
+		item.CheckedAt = r.checked.Format("2006-01-02T15:04:05.999999999Z07:00")
 		item.Content = truncate(item.Content, 3000)
-		item.Title = truncate(item.Title, 300)
+		item.Title = truncate(strings.TrimSpace(item.Title), 300)
+		item.Favicon = cleanURL(item.Favicon)
 		if i, ok := s.index[u]; ok {
 			// Upgrade snippets in place without discarding ranking or metadata.
 			old := &out.Results[i]
 			old.Score = max(old.Score, item.Score)
+			enriched := old.Title == "" && item.Title != "" || old.Favicon == "" && item.Favicon != ""
+			if old.Favicon == "" {
+				old.Favicon = item.Favicon
+			}
 			if old.Title == "" {
 				old.Title = item.Title
 			}
@@ -181,9 +222,13 @@ func (s *research) merge(out *Report, q Query, r response) int {
 				old.PublishedDate = item.PublishedDate
 			}
 			if q.Action == ActionSearch || old.Source == ActionExtract || old.Source == q.Action {
+				// Late metadata can complete a card without downgrading a page to a snippet.
+				if enriched {
+					count++
+				}
 				continue
 			}
-			old.Content, old.Source = item.Content, item.Source
+			old.Content, old.Source, old.CheckedAt = item.Content, item.Source, item.CheckedAt
 		} else {
 			s.known[u] = true
 			s.index[u] = len(out.Results)

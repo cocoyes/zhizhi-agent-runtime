@@ -46,6 +46,7 @@ func (p *Provider) Crawl(ctx context.Context, req search.SiteRequest) ([]search.
 }
 
 func (p *Provider) pages(ctx context.Context, operation string, body map[string]any, advanced bool) ([]search.Result, error) {
+	body["include_favicon"] = true
 	if advanced {
 		body["extract_depth"] = "advanced"
 	}

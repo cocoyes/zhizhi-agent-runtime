@@ -75,7 +75,33 @@ When search or task tools are enabled, the runtime appends the current local dat
 | Fast | 1 | 1 | Run one keyword search without planning |
 | Deep | 4 | 12 | Follow sources over several rounds using advanced Tavily search and extraction |
 
-Defaults allow four requests per round, three concurrent requests, five results per request and 30 seconds overall. Adjust these limits and `Prompt` in `search.Config`. Planning shares the run model, call budget and middleware by default. When setting `search.Config.Model`, manage its costs and limits separately. Custom `search.Provider` implementations must support concurrency and context cancellation. For standalone use, call `search.New(cfg)` and `engine.Search(ctx, request, metadata, observer)`. Queries go to the provider, so exclude sensitive data.
+Defaults allow four requests per round, three concurrent requests, five results per request and 30 seconds overall. Adjust these limits and `Prompt` in `search.Config`. Planning uses the base model or `search.Config.Model` with its own prompt. Both use the Run counter and token accounting. Conversation model middleware is skipped. Attach any required planner-specific wrappers to the configured model. The runtime cannot strip instructions embedded inside a supplied client. Custom `search.Provider` implementations must support concurrency and context cancellation. For standalone use, call `search.New(cfg)` and `engine.Search(ctx, request, metadata, observer)`. Queries go to the provider, so exclude sensitive data.
+
+### Search sessions and reports
+
+`WithSearch` creates an in-memory session for each Run. Standalone calls are isolated unless they share a context from `ctx = engine.WithSession(ctx)` on the same engine. Scope this context to one identity and policy. Session data and search limits restart after checkpoint recovery. No search cache is persisted.
+
+```go
+cfg := search.Config{
+    Provider: provider, Mode: search.Auto,
+    Limits: search.Limits{
+        Requests: 8, Parallel: 3, ExtractPages: 10, CrawlPages: 5,
+        PlannerCalls: 4, Timeout: 25*time.Second,
+        AnswerTime: 2*time.Second, AnswerCalls: 1,
+    },
+    DomainPrompt: "Check version-specific claims against official release notes.",
+    Citation: search.CiteInHost,
+}
+```
+
+- Zero session limits add no restriction. The session clock starts at the first search. AnswerTime leaves room before the parent deadline. AnswerCalls applies to the runtime model ledger. Per-search limits still apply.
+- Concurrent identical operations share work. The first 128 successful operations are cached, including empty results. Failures consume dispatched request slots. Extract reserves the target count and Crawl reserves the requested limit. These are upper bounds, not vendor charges. A 429 pauses new dispatches for Retry-After or one second by default.
+- Inspect `Report.Status` even when error is nil. Use `success` evidence normally, describe gaps for `partial`, distinguish `empty` from `unavailable`. Check `StopReason`, `Warnings` and optional `RetryAt`. Internal deadlines preserve clipped evidence. Parent cancellation always returns an error. For callers relying on errors for timeout or unavailable reports, enable `StrictErrors`. Generic tools discard outputs returned with errors.
+- `Report.Stats` separates actual provider calls, reserved pages, planner calls, reused requests and elapsed milliseconds. `FirstEvidenceMS` measures the first valid source, including cache hits.
+- Consume `search.evidence.upserted` by source_id, correlating search_id, round and sequence. A page may upgrade a snippet. Both the observer and `Agent.Stream().Recv` deliver `search.evidence.upserted` (Go constant `zhizhi.EventSearchEvidence`) during collection. Read `title`, `url` and `favicon` from the same event's Data. A missing title falls back to the hostname. Use a generic icon when favicon is empty or fails to load. Display URLs and icon URLs omit query parameters. Tavily requests favicons for Search, Extract and Crawl. Custom providers may set `search.Result.Favicon`. Treat remote images as untrusted and apply your site's image policy. Reconcile with the sorted final report. Map-only links stay in Links. Observer callbacks must be concurrency-safe and fast. Internal query events can contain raw inputs. The async event bridge only forwards selected search fields. Treat full reports and tool payloads as private.
+- Set `Policy` to inspect or redact planner System/Input and provider Query data before dispatch or cache lookup. Return an error to deny. Check every field including URLs and free text. Rewritten targets still need to be known and valid. The default only applies built-in target checks. Authorization, private parameter detection and network enforcement remain host responsibilities.
+- In Auto, `QuickStart` can return `search.ActionSearch` or `search.ActionExtract` to skip initial planning. Returning an empty action keeps normal planning. Use `Sufficient` to stop on adequate evidence, otherwise the planner can refine it. Both hooks default to nil. `Rank` optionally replaces score ordering. Ties keep plan order.
+- `DomainPrompt` appends guidance while preserving the default checks. Citation modes are `CiteURLs` (default), `CiteInHost` and `CiteFlexible`. These guide the model through the tool description. The host renders its own source cards.
 
 ### Following evidence across pages
 
@@ -100,10 +126,10 @@ Each round receives prior calls, outcomes, discovered links, evidence excerpts a
 
 The planner can stop with `{"queries":[]}` after the first round. Repeated actions are skipped. Two consecutive rounds without new links or evidence also stop the loop. Use Deep for a sequence such as search → map → extract. Use `SearchOnly: true` to keep keyword planning while disabling page operations.
 
-- `MaxQueries` counts all provider requests including failures. A batch extract counts once. Provider billing depends on the operation and pages processed. `MaxResults` also bounds extraction batch size and site traversal results. Tavily accepts up to 20 URLs per extract request.
+- `MaxQueries` bounds planned operations including cache hits and failures. A batch extract counts once. Provider billing depends on the operation and pages processed. `MaxResults` also bounds extraction batch size and site traversal results. Tavily accepts up to 20 URLs per extract request.
 - `MaxDepth` defaults to 1 in Auto and 2 in Deep. `MaxEvidenceChars` defaults to 24,000 characters across page contents, with up to 600 characters per source for planning and 3,000 for the final report.
 - `Report.Queries` records the operations. `Report.Results` holds evidence with a source action. `Report.Links` contains discovered URLs that alone cannot support factual claims. Partial failures retain successful pages and add warnings. `Report.StopReason` records why execution ended.
-- `search.query.*` events include the action. Completion events report the number of calls and the stop reason. Example 16 prints the plan as it runs.
+- `search.query.*` events include the action. Completion events report the number of calls and the stop reason. Example 16 prints source updates as they arrive.
 
 ## Tools and schedules
 
