@@ -28,7 +28,7 @@ Use it inside a Go service, assistant, or automation application. You supply the
 Requires **Go 1.25+** and a model endpoint. The built-in adapter supports OpenAI-compatible Chat Completions; you can also implement the `model.Model` interface for another provider. Tool workflows require a model that supports tool calling. Docker is optional and needed only for Skill script execution.
 
 ```bash
-go get github.com/cocoyes/zhizhi-agent-runtime@v1.1.5
+go get github.com/cocoyes/zhizhi-agent-runtime@v1.1.6
 ```
 
 ## Quickstart

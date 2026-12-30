@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### 1.1.6 – Smart search
+
+- Stream source titles, URLs and optional favicons through observers and
+  `Agent.Stream()`. Stable source IDs let clients update snippets in place
+  when page content arrives.
+- Preserve evidence on internal timeouts and partial failures. Check
+  `Report.Status` even when the error is nil, or opt into `StrictErrors`.
+- Share request budgets, concurrency limits, cached results and rate-limit
+  cooldowns within a Run. Count separately configured search models against
+  the same model budget and isolate planning from conversation middleware.
+- Fix deduplication across languages and time ranges. Add optional Auto
+  shortcuts, ranking, citation, domain guidance and outbound policy hooks.
+
+
 ## 1.1.1 - 2026-11-01
 
 - Added opt-in execution of explicitly approved Skill Python scripts using the

@@ -28,7 +28,7 @@
 需要 **Go 1.25+** 和模型服务。内置适配器支持 OpenAI 兼容的 Chat Completions 接口，也可以实现 `model.Model` 接入其他模型。工具调用场景需要模型支持 Tool Calling。Docker 为可选依赖，仅执行 Skill 脚本时需要。
 
 ```bash
-go get github.com/cocoyes/zhizhi-agent-runtime@v1.1.1
+go get github.com/cocoyes/zhizhi-agent-runtime@v1.1.6
 ```
 
 ## 快速开始
