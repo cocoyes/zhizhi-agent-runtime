@@ -51,8 +51,7 @@ func run(ctx context.Context, m model.Model) error {
 
 	question := strings.TrimSpace(strings.Join(os.Args[1:], " "))
 	if question == "" {
-		question = "帮我看看fantopia最近在卖什么票，哪些还能买的"
-		//question = "Could you look up the latest developments in the Chinese and Korean entertainment industries for me?"
+		question = "Could you look up the latest developments in the Chinese and Korean entertainment industries for me?"
 	}
 	resp, err := agent.Run(ctx, zhizhi.Request{
 		Input:    question,
